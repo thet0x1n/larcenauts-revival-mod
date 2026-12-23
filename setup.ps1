@@ -1,0 +1,148 @@
+$ErrorActionPreference='Stop'
+function FindGame($roots){
+ $libraries=@()
+ foreach($root in $roots){
+  if(!$root){continue}
+  $libraries+=$root
+  $vdf=Join-Path $root 'steamapps/libraryfolders.vdf'
+  if([IO.File]::Exists($vdf)){
+   foreach($m in [regex]::Matches([IO.File]::ReadAllText($vdf),'(?im)^\s*"(?:path|\d+)"\s+"([^"]+)"')){
+    $libraries+=$m.Groups[1].Value.Replace('\\','\')
+   }
+  }
+ }
+ foreach($lib in ($libraries|Select-Object -Unique)){
+  if(![IO.Directory]::Exists($lib)){continue}
+  $apps=Join-Path $lib 'steamapps'
+  $manifest=Join-Path $apps 'appmanifest_421190.acf'
+  $folder='Larcenauts'
+  if([IO.File]::Exists($manifest) -and [IO.File]::ReadAllText($manifest) -match '"installdir"\s+"([^"\\/]+)"'){$folder=$Matches[1]}
+  $dir=Join-Path $apps "common/$folder/Firestorm/Binaries/Win64"
+  if([IO.File]::Exists((Join-Path $dir 'Firestorm-Win64-Shipping.exe'))){$dir}
+ }
+}
+function PickGame {
+ $steam=(Get-ItemProperty 'HKCU:\Software\Valve\Steam' -ErrorAction SilentlyContinue).SteamPath
+ $machine=(Get-ItemProperty 'HKLM:\SOFTWARE\WOW6432Node\Valve\Steam' -ErrorAction SilentlyContinue).InstallPath
+ $games=@(FindGame @($steam,$machine,"${env:ProgramFiles(x86)}\Steam")|Select-Object -Unique)
+ if($games.Count -eq 1){return $games[0]}
+ Add-Type -AssemblyName System.Windows.Forms
+ $picker=New-Object System.Windows.Forms.OpenFileDialog
+ $picker.Title='Select Larcenauts.exe or Firestorm-Win64-Shipping.exe in your Steam installation'
+ $picker.Filter='Larcenauts|Larcenauts.exe;Firestorm-Win64-Shipping.exe'
+ if($games.Count){$picker.InitialDirectory=$games[0]}
+ if($picker.ShowDialog() -ne 'OK'){exit 2}
+ $dir=Split-Path -Parent $picker.FileName
+ if([IO.Path]::GetFileName($picker.FileName) -eq 'Larcenauts.exe'){$dir=Join-Path $dir 'Firestorm/Binaries/Win64'}
+ return $dir
+}
+function Runtime {
+ $sys=[Environment]::SystemDirectory
+ $missing=@('msvcp140.dll','msvcp140_atomic_wait.dll','msvcp140_codecvt_ids.dll','vcruntime140.dll','vcruntime140_1.dll')|Where-Object {![IO.File]::Exists((Join-Path $sys $_))}
+ if(!$missing){return}
+ $vc=Join-Path $env:REVIVAL_TEMP 'vc_redist.x64.exe'
+ [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
+ try{Invoke-WebRequest 'https://aka.ms/vc14/vc_redist.x64.exe' -UseBasicParsing -OutFile $vc -TimeoutSec 180}catch{throw 'Microsoft Visual C++ x64 is missing. Connect to the internet and run setup again.'}
+ $sig=Get-AuthenticodeSignature -LiteralPath $vc
+ if($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'CN=Microsoft Corporation,'){throw 'Could not verify Microsoft signature on Visual C++ setup.'}
+ $proc=Start-Process -FilePath $vc -ArgumentList '/install /passive /norestart' -Wait -PassThru
+ if($proc.ExitCode -eq 3010){throw 'Visual C++ installed. Restart Windows and run this installer again.'}
+ if($proc.ExitCode -ne 0){throw "Visual C++ setup returned $($proc.ExitCode)."}
+}
+function UpdateIni($ini,$out){
+ $enc=[Text.UTF8Encoding]::new($false,$true)
+ $text=''
+ if([IO.File]::Exists($ini)){
+  $b=[IO.File]::ReadAllBytes($ini)
+  if($b.Length -ge 2){
+   if($b[0] -eq 255 -and $b[1] -eq 254){$enc=[Text.Encoding]::Unicode}
+   if($b[0] -eq 254 -and $b[1] -eq 255){$enc=[Text.Encoding]::BigEndianUnicode}
+  }
+  $text=$enc.GetString($b)
+ }
+ $bom=''
+ if($text.StartsWith([string][char]0xfeff,[StringComparison]::Ordinal)){$bom=[string][char]0xfeff;$text=$text.Substring(1)}
+ $nl=if($text.Contains("`n") -and !$text.Contains("`r`n")){"`n"}else{"`r`n"}
+ $text=$text -replace '(?im)^[ \t]*GameDefaultMap[ \t]*=[ \t]*/Game/Maps/IronTurtle/MP_Canal_V2_P[ \t]*\r?\n?', ''
+ $text=$text -replace '(?im)^[ \t]*LocalMapOptions[ \t]*=[ \t]*\?game=/Game/Gameplay/Core/GameModes/TeamCaptureBall_(?:SmallMap_)?GameModeBP\.TeamCaptureBall_(?:SmallMap_)?GameModeBP_C\?DisableBots=[01][ \t]*\r?\n?', ''
+ $text=$text -replace '(?im)^[ \t]*ig\.(?:Bots\.Backfill|UseMatchmakingTeams)[ \t]*=[^\r\n]*\r?\n?',''
+ $settings="ig.Bots.Backfill=1${nl}ig.UseMatchmakingTeams=0$nl"
+ $section=[regex]::Match($text,'(?im)^[ \t]*\[SystemSettings\][ \t]*(?:\r?\n|$)')
+ if($section.Success){
+  if(!$section.Value.EndsWith("`n")){$settings=$nl+$settings}
+  $text=$text.Insert($section.Index+$section.Length,$settings)
+ }else{
+  if($text -and !$text.EndsWith("`n")){$text+=$nl}
+  $text+="[SystemSettings]$nl$settings"
+ }
+ [IO.File]::WriteAllBytes($out,$enc.GetBytes($bom+$text))
+}
+function InstallRevival($base,$local,$src){
+ if(![IO.File]::Exists((Join-Path $base 'Firestorm-Win64-Shipping.exe'))){throw 'Invalid Larcenauts game directory.'}
+ if(Get-Process -Name 'Firestorm-Win64-Shipping','Larcenauts' -ErrorAction SilentlyContinue){throw 'Close Larcenauts before running setup.'}
+ $ini=Join-Path $local 'Firestorm/Saved/Config/WindowsClient/Engine.ini'
+ $dll=Join-Path $base 'dwmapi.dll'
+ $loader=Join-Path $base 'ue4ss'
+ $mod='ue4ss/Mods/CanalProbe/scripts/main.lua'
+ $fresh=!(Test-Path -LiteralPath $loader)
+ if(Test-Path -LiteralPath (Join-Path $base 'UE4SS.dll')){throw 'Legacy UE4SS found. Restore a clean game before using this installer.'}
+ if($fresh -and (Test-Path -LiteralPath $dll)){throw 'An existing dwmapi.dll was found. Setup will not overwrite it.'}
+ $work=Split-Path -Parent $src
+ $files=[ordered]@{}
+ if(!$fresh){
+  foreach($file in @('dwmapi.dll','ue4ss/UE4SS.dll','ue4ss/Mods/mods.txt')){
+   if(![IO.File]::Exists((Join-Path $base $file))){throw "Incomplete UE4SS installation. Missing $file."}
+  }
+  $mods=Join-Path $base 'ue4ss/Mods/mods.txt'
+  $list=[IO.File]::ReadAllText($mods)
+  $pattern='(?im)^[ \t]*CanalProbe[ \t]*:[^\r\n]*\r?\n?'
+  $list="CanalProbe : 1`r`n"+($list -replace $pattern,'')
+  $files[(Join-Path $base $mod)]=Join-Path $src $mod
+  $files[$mods]=Join-Path $work 'mods.new'
+  [IO.File]::WriteAllText($files[$mods],$list)
+ }else{
+  foreach($f in Get-ChildItem -LiteralPath (Join-Path $src 'ue4ss') -File -Recurse){
+   $files[(Join-Path $base $f.FullName.Substring($src.Length+1))]=$f.FullName
+  }
+ }
+ $files[(Join-Path $base 'Collect-Revival.cmd')]=Join-Path $src 'Collect-Revival.cmd'
+ $files[$ini]=Join-Path $work 'engine.new'
+ UpdateIni $ini $files[$ini]
+ if($fresh){$files[$dll]=Join-Path $src 'dwmapi.dll'}
+ Runtime
+ $backup=Join-Path $base ('RevivalBackup-'+(Get-Date -Format 'yyyyMMdd-HHmmss-fff'))
+ [void][IO.Directory]::CreateDirectory($backup)
+ $saved=@{}
+ $done=New-Object System.Collections.ArrayList
+ $dirs=New-Object System.Collections.ArrayList
+ foreach($dest in $files.Keys){
+  if([IO.File]::Exists($dest)){
+   $saved[$dest]=Join-Path $backup ([IO.Path]::GetFileName($dest))
+   [IO.File]::Copy($dest,$saved[$dest])
+  }
+ }
+ try{
+  foreach($dest in $files.Keys){
+   $dir=Split-Path -Parent $dest
+   while(![IO.Directory]::Exists($dir)){[void]$dirs.Insert(0,$dir);$dir=Split-Path -Parent $dir}
+   [void][IO.Directory]::CreateDirectory((Split-Path -Parent $dest))
+   [void]$done.Insert(0,$dest)
+   [IO.File]::Copy($files[$dest],$dest,$saved.ContainsKey($dest))
+   if((Get-FileHash -LiteralPath $dest).Hash -ne (Get-FileHash -LiteralPath $files[$dest]).Hash){throw "Verification failed for $dest"}
+  }
+ }catch{
+  $reason=$_.Exception.Message
+  $failed=$false
+  foreach($dest in $done){
+   try{
+    if($saved.ContainsKey($dest)){[IO.File]::Copy($saved[$dest],$dest,$true)}
+    elseif([IO.File]::Exists($dest)){[IO.File]::Delete($dest)}
+   }catch{$failed=$true}
+  }
+  foreach($dir in ($dirs | Sort-Object Length -Descending)){try{[IO.Directory]::Delete($dir,$false)}catch{}}
+  if(!$saved.Count){try{[IO.Directory]::Delete($backup)}catch{}}
+  if($failed){throw "$reason Rollback incomplete. Check $backup"}
+  throw "$reason Installation rolled back."
+ }
+ if(!$saved.Count){try{[IO.Directory]::Delete($backup)}catch{}}
+}
