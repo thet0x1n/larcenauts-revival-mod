@@ -1,4 +1,4 @@
-# Larcenauts Revival Mod
+# Larcenauts (PCVR) Revival Mod
 The servers may be offline, but the fight isn't over.
 
 The Larcenauts Revival Mod is an unofficial community project dedicated to bringing Larcenauts back to life following the shutdown of its official servers. Experience the fast-paced, team-based VR combat once again through offline matches against AI-controlled opponents.
