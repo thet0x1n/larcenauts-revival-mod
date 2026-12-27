@@ -18,15 +18,44 @@ try{InstallRevival $base $root $src}catch{$err=$_.Exception.Message}
 check ($err -match 'not overwrite' -and [IO.File]::ReadAllText("$base/dwmapi.dll") -eq 'existing') 'unknown DLL'
 [IO.File]::Delete("$base/dwmapi.dll")
 InstallRevival $base $root $src
-check (([IO.File]::ReadAllText($ini) -match 'ig.Bots.Backfill=1') -and (Test-Path "$base/ue4ss/UE4SS.dll") -and ([IO.File]::ReadAllText("$base/ue4ss/Mods/CanalProbe/scripts/main.lua") -match 'Loaded v0.25')) 'clean install'
+check (([IO.File]::ReadAllText($ini) -match 'ig.Bots.Backfill=1') -and (Test-Path "$base/ue4ss/UE4SS.dll") -and ([IO.File]::ReadAllText("$base/ue4ss/Mods/CanalProbe/scripts/main.lua") -match 'Loaded v0.72')) 'clean install'
+$bridge="ue4ss/Mods/CanalProbe/scripts/RevivalStick.dll"
+check (Test-Path "$base/$bridge") 'clean stick bridge'
+[IO.File]::Delete("$base/$bridge")
 $mods="$base/ue4ss/Mods/mods.txt"
 [IO.File]::WriteAllText($mods,"OtherMod : 1`nCanalProbe : 0`n")
 [IO.File]::WriteAllText($ini,"[SystemSettings]`nOther=abc`nig.UseMatchmakingTeams=1`n",[Text.Encoding]::Unicode)
 InstallRevival $base $root $src
 InstallRevival $base $root $src
+check ((Get-FileHash "$base/$bridge").Hash -eq (Get-FileHash "$src/$bridge").Hash) 'upgrade stick bridge'
 check ([IO.File]::ReadAllText($mods) -eq "CanalProbe : 1`r`nOtherMod : 1`n") 'repeat install'
 check ([IO.File]::ReadAllText($ini) -eq "[SystemSettings]`nig.Bots.Backfill=1`nig.UseMatchmakingTeams=0`nOther=abc`n") 'UTF16 existing settings'
 check (@(Get-ChildItem "$base/RevivalBackup-*/Engine.ini").Count -eq 2) 'backups'
+$lua="ue4ss/Mods/CanalProbe/scripts/main.lua"
+InstallRevival $base $root $src $false $true $false
+check (!(Test-Path "$base/$bridge") -and !([IO.File]::ReadAllText("$base/$lua").Contains('RevivalStick.dll'))) 'remove hold on upgrade'
+InstallRevival $base $root $src $true
+check ((Test-Path "$base/$bridge") -and [IO.File]::ReadAllText("$base/$lua").Contains('RevivalStick.dll')) 'restore hold'
+$plain="$root/plain"
+[void][IO.Directory]::CreateDirectory($plain)
+[IO.File]::WriteAllText("$plain/Firestorm-Win64-Shipping.exe",'dummy')
+InstallRevival $plain $plain $src $false $true $false
+check (!(Test-Path "$plain/$bridge") -and (Test-Path "$plain/$lua")) 'clean original controls'
+$dir=Join-Path $base '../../Config/SteamVRBindings'
+[void][IO.Directory]::CreateDirectory($dir)
+[IO.File]::WriteAllText((Join-Path $dir 'knuckles.json'),'{"controller_type":"knuckles","bindings":{"/actions/main":{"sources":[{"path":"/user/hand/left/input/thumbstick","inputs":{"position":{"output":"/actions/main/in/wrong"}}},{"path":"/user/hand/right/input/thumbstick","inputs":{"position":{"output":"/actions/main/in/custom_axis2d"}}}]}}}')
+foreach($h in @($true,$false)){
+ foreach($s in @($true,$false)){
+  foreach($j in @($true,$false)){
+  InstallRevival $base $root $src $h $s $j
+  check ((Test-Path "$base/RevivalJump.ini") -eq $j) 'jump binding install/remove'
+  if($j){check ([IO.File]::ReadAllText("$base/RevivalJump.ini").Contains('Axis=/actions/main/in/custom_axis2d')) 'Index binding lookup'}
+  $body=[IO.File]::ReadAllText("$base/$lua")
+  check (($body.Contains('Slide start speed=') -eq $s) -and ((Test-Path "$base/$bridge") -eq ($h -or $j)) -and ($body.Contains('RevivalJump') -eq $j) -and ($body.Contains('Hold sprint bridge loaded') -eq $h)) "hold $h slide $s jump $j"
+  [IO.File]::WriteAllText("$pwd/config-$h-$s-$j.lua",$body)
+  }
+ }
+}
 $bad="$root/failed"
 [void][IO.Directory]::CreateDirectory($bad)
 [IO.File]::WriteAllText("$bad/Firestorm-Win64-Shipping.exe",'dummy')

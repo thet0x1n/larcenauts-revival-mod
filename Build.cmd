@@ -13,7 +13,7 @@ if not defined COMPILER (
 )
 "%COMPILER%" "revival.nsi"
 set "RESULT=%ERRORLEVEL%"
-if "%RESULT%"=="0" echo Created Larcenauts-Revival-Mod-v0.25-Setup.exe beside Build.cmd
+if "%RESULT%"=="0" echo Created Larcenauts-Revival-Mod-v0.72-Setup.exe beside Build.cmd
 popd
 pause
 exit /b %RESULT%

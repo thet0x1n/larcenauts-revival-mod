@@ -77,7 +77,28 @@ function UpdateIni($ini,$out){
  }
  [IO.File]::WriteAllBytes($out,$enc.GetBytes($bom+$text))
 }
-function InstallRevival($base,$local,$src){
+function FindRightAxis($base){
+ $root=[IO.Path]::GetFullPath((Join-Path $base '../..'))
+ $paths=@((Join-Path $root 'Config/SteamVRBindings'),(Join-Path $root 'Content/SteamVRBindings'),(Join-Path $base 'SteamVRBindings'),(Join-Path $root 'Saved/Config/SteamVRBindings'))
+ $other=$null
+ foreach($dir in $paths){
+  if(![IO.Directory]::Exists($dir)){continue}
+  foreach($file in Get-ChildItem -LiteralPath $dir -Filter '*.json' -File){
+   try{
+    $json=ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($file.FullName))
+    foreach($source in $json.bindings.'/actions/main'.sources){
+     if($source.path -notmatch '^/user/hand/right/input/(thumbstick|joystick)$'){continue}
+     $axis=[string]$source.inputs.position.output
+     if($axis -notmatch '^/actions/main/in/[a-z0-9_.-]{1,96}$'){continue}
+     if($json.controller_type -match 'knuckles|valveindex' -or $file.Name -match 'knuckles|valveindex'){return $axis}
+     if(!$other){$other=$axis}
+    }
+   }catch{continue}
+  }
+ }
+ return $other
+}
+function InstallRevival($base,$local,$src,$hold=$true,$slide=$true,$jump=$true){
  if(![IO.File]::Exists((Join-Path $base 'Firestorm-Win64-Shipping.exe'))){throw 'Invalid Larcenauts game directory.'}
  if(Get-Process -Name 'Firestorm-Win64-Shipping','Larcenauts' -ErrorAction SilentlyContinue){throw 'Close Larcenauts before running setup.'}
  $ini=Join-Path $local 'Firestorm/Saved/Config/WindowsClient/Engine.ini'
@@ -98,12 +119,50 @@ function InstallRevival($base,$local,$src){
   $pattern='(?im)^[ \t]*CanalProbe[ \t]*:[^\r\n]*\r?\n?'
   $list="CanalProbe : 1`r`n"+($list -replace $pattern,'')
   $files[(Join-Path $base $mod)]=Join-Path $src $mod
+  $stick='ue4ss/Mods/CanalProbe/scripts/RevivalStick.dll'
+  $files[(Join-Path $base $stick)]=Join-Path $src $stick
   $files[$mods]=Join-Path $work 'mods.new'
   [IO.File]::WriteAllText($files[$mods],$list)
  }else{
   foreach($f in Get-ChildItem -LiteralPath (Join-Path $src 'ue4ss') -File -Recurse){
    $files[(Join-Path $base $f.FullName.Substring($src.Length+1))]=$f.FullName
   }
+ }
+ if(!$hold){
+  $bridge=Join-Path $base 'ue4ss/Mods/CanalProbe/scripts/RevivalStick.dll'
+  if(!$jump){$files.Remove($bridge)
+  if([IO.File]::Exists($bridge)){$files[$bridge]=$null}}
+  $script=[IO.File]::ReadAllText((Join-Path $src $mod))
+  $start=$script.IndexOf('local holdSprint=(function()')
+  $end=$script.IndexOf('local sprintWorld',$start)
+  if($start -lt 0 -or $end -le $start){throw 'Cannot configure sprint option.'}
+  $stub="local holdSprint={sample=function()end,reset=function()end,active=function()return false end}`n"
+  $files[(Join-Path $base $mod)]=Join-Path $work 'standard.lua'
+  [IO.File]::WriteAllText((Join-Path $work 'standard.lua'),$script.Substring(0,$start)+$stub+$script.Substring($end))
+ }
+ if(!$slide){
+  $dest=Join-Path $base $mod
+  $script=[IO.File]::ReadAllText($files[$dest])
+  $start=$script.IndexOf('local crouchSlide=(function()')
+  $end=$script.IndexOf('local holdSprint=',$start)
+  if($start -lt 0 -or $end -le $start){throw 'Cannot configure slide option.'}
+  $files[$dest]=Join-Path $work 'noslide.lua'
+  [IO.File]::WriteAllText($files[$dest],$script.Substring(0,$start)+"local crouchSlide={sample=function()end,reset=function()end}`n"+$script.Substring($end))
+ }
+ $jumpIni=Join-Path $base 'RevivalJump.ini'
+ if($jump){
+  $axis=FindRightAxis $base
+  $files[$jumpIni]=Join-Path $work 'jump.new'
+  [IO.File]::WriteAllText($files[$jumpIni],"[Jump]`r`nAxis=$axis`r`n",[Text.Encoding]::ASCII)
+ }elseif([IO.File]::Exists($jumpIni)){$files[$jumpIni]=$null}
+ if(!$jump){
+  $dest=Join-Path $base $mod
+  $script=[IO.File]::ReadAllText($files[$dest])
+  $start=$script.IndexOf('local stickJump=(function()')
+  $end=$script.IndexOf('local crouchSlide=',$start)
+  if($start -lt 0 -or $end -le $start){throw 'Cannot configure jump option.'}
+  $files[$dest]=Join-Path $work 'nojump.lua'
+  [IO.File]::WriteAllText($files[$dest],$script.Substring(0,$start)+"local stickJump={sample=function()end,reset=function()end}`n"+$script.Substring($end))
  }
  $files[(Join-Path $base 'Collect-Revival.cmd')]=Join-Path $src 'Collect-Revival.cmd'
  $files[$ini]=Join-Path $work 'engine.new'
@@ -127,6 +186,7 @@ function InstallRevival($base,$local,$src){
    while(![IO.Directory]::Exists($dir)){[void]$dirs.Insert(0,$dir);$dir=Split-Path -Parent $dir}
    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $dest))
    [void]$done.Insert(0,$dest)
+   if($null -eq $files[$dest]){[IO.File]::Delete($dest);continue}
    [IO.File]::Copy($files[$dest],$dest,$saved.ContainsKey($dest))
    if((Get-FileHash -LiteralPath $dest).Hash -ne (Get-FileHash -LiteralPath $files[$dest]).Hash){throw "Verification failed for $dest"}
   }

@@ -1,0 +1,6 @@
+LIBRARY RevivalStick.dll
+EXPORTS
+RevivalLeft
+RevivalRight
+
+RevivalJump
