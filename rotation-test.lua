@@ -3,7 +3,7 @@ local src=file:read("*a") file:close()
 local requests=0
 function StaticFindObject()return {OpenLevel=function()requests=requests+1 end}end
 function FName(x)return x end
-local finish,resume,peek=assert(load(src:match('^(.-)log%("Loaded v0%.72%.')..[[
+local finish,resume,peek=assert(load(src:match('^(.-)log%("Loaded v1%.54%.')..[[
 podium=false
 remember=function()end
 return finish,continueFromLobby,function()return pending end
@@ -36,3 +36,19 @@ assert(#queue==2)
 queue[1]() assert(calls==0)
 queue[2]() assert(calls==1)
 print("Rotation, lobby recovery, early return and dropped callback passed")
+assert(not src:find("advanceDeathmatch",1,true))
+for _,index in ipairs({1,2,3,19,20}) do
+ local advance=assert(load(src:match('^(.-)log%("Loaded v1%.54%.')..[[
+ remember=function()end
+ gallery=function()end
+ return finish
+ ]]))()
+ local game={index=index,played=true}
+ local before=requests
+ for left=38,1,-1 do
+  gs.GetPostMatchCountdownSecondsRemaining=function()return left end
+  advance(game,{},gs,{},100-left)
+  assert(requests==before+(left==1 and 1 or 0))
+ end
+ assert(game.shown)
+end

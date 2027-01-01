@@ -80,7 +80,8 @@ local function position(w)
 end
 
 -- Keep identifiers and coordinates, never cache live UE objects between ticks.
-local function controller(starting)
+local frameCache
+local function findController(starting)
     local found=FindFirstOf("PlayerController")
     -- Do not invoke player methods on controllers from a previous world.
     if starting then
@@ -102,6 +103,13 @@ local function controller(starting)
     end
     return found
 end
+local function controller(starting)
+    if not starting and frameCache and valid(frameCache.pc) then return frameCache.pc end
+    local pc=findController(starting)
+    if not starting and frameCache then frameCache.pc=pc end
+    return pc
+end
+
 local function dead(o)
     return get(function() return o:IsActorBeingDestroyed() end)==true or
         get(function() return o.bIsDead end)==true or get(function() return o:IsDead() end)==true or
@@ -124,7 +132,12 @@ local function localMatch(w,gm,pc)
 end
 local session
 local function same(o,w) return valid(o) and get(function() return name(o:GetWorld()) end)==name(w) end
-local function list(class) return get(function() return FindAllOf(class) end) or {} end
+local function list(class)
+    if class=="PlayerState" and frameCache and frameCache.players then return frameCache.players end
+    local rows=get(function()return FindAllOf(class)end) or {}
+    if frameCache and class=="PlayerState" then frameCache.players=rows end
+    return rows
+end
 local function randomPoint(w,p,r,allowOther)
     local nav=get(function() return StaticFindObject("/Script/NavigationSystem.Default__NavigationSystemV1") end)
     if not valid(nav) then nav=get(function() return FindFirstOf("NavigationSystemV1") end) end
@@ -323,6 +336,323 @@ end
 local function eligible(item)
     return not ((item.map=="MP_Anderson9_P" or item.map=="MP_Canal_V2_P") and item.mode=="TeamCaptureBall_GameModeBP")
 end
+-- Separate trial. Request capacities at level creation, never resize live
+-- team arrays or pass an unverified team index into native functions.
+local tri={}
+-- Build a single score snapshot for the full board and weapon display.
+tri.palette={
+    [0]={"BLUE",.025,.18,.85},[1]={"RED",.76,.025,.045},
+    [2]={"YELLOW",1,.78,.015},[3]={"GREEN",.02,.51,.13}}
+for k=4,11 do tri.palette[k]={"SOLO "..(k+1),.05,.1,.18} end
+function tri.snapshot(w,gs,pc,solo,session)
+    local function number(v)
+        if type(v)=="number" then return v end
+        local n=get(function()return v:get()end)
+        if type(n)=="number" then return n end
+    end
+    local function numeric(f) return number(get(f)) end
+    local teams={solo=solo}
+    for k=0,(solo and 11 or 3) do
+        local v=numeric(function()return gs.MatchTeamScoreList[k+1]end)
+        if not solo and not v then return end
+        teams[k+1]={id=k,score=v,players={}}
+    end
+    for _,ps in ipairs(list("PlayerState")) do
+        if same(ps,w) then
+            local k=ps:GetTeam()
+            if type(k)~="number" or not teams[k+1] then return end
+            local label=get(function()return ps:GetPlayerName():ToString()end)
+                or get(function()return ps.PlayerNamePrivate:ToString()end) or "Player"
+            if not solo and name(ps)==name(pc.PlayerState) then label="YOU  "..label end
+            local pts=get(function()return ps.PlayerScore end)
+            if type(pts)~="number" then pts=get(function()return ps.Score end) end
+            if solo then
+                local row=teams[k+1]
+                row.mine=name(ps)==name(pc.PlayerState)
+                row.prof=field(function()return ps:GetProfession()end)
+                local kits=session and session.kits or {}
+                if not kits[row.prof] then
+                    local body=name(get(function()return ps:GetOwner():K2_GetPawn()end))
+                    row.prof=body:match("([%w]+)_PlayerCharacter") or field(function()return ps:GetProfessionOnNextSpawn()end)
+                end
+                row.icon=kits[row.prof] and kits[row.prof].icon
+                row.deaths=numeric(function()return ps.Deaths end)
+                row.assists=numeric(function()return ps.Assists end) or numeric(function()return gs.TeamAssistList[k+1]end)
+                row.kills=numeric(function()return ps.Kills end)
+                row.slotKills=numeric(function()return gs.TeamKillList[k+1]end)
+                row.round=numeric(function()return gs.RoundTeamScoreList[k+1]end)
+                row.points=numeric(function()return ps.PlayerScore end)
+                row.base=numeric(function()return ps.Score end)
+            end
+            table.insert(teams[k+1].players,{label=label,pts=tonumber(pts) or 0})
+        end
+    end
+    for _,team in ipairs(teams) do
+        if #team.players~=(solo and 1 or 3) then return end
+        table.sort(team.players,function(a,b)
+            if a.pts==b.pts then return a.label<b.label end
+            return a.pts>b.pts
+        end)
+    end
+    if solo then
+        -- Use a single unit for the entire board, including players with zero kills.
+        local first,chosen
+        local report={}
+        for _,key in ipairs({"kills","slotKills","round","score","points","base"}) do
+            local total,complete=0,true
+            for _,row in ipairs(teams) do
+                if type(row[key])~="number" then complete=false break end
+                total=total+math.abs(row[key])
+            end
+            report[#report+1]=key.."="..(complete and tostring(total) or "?")
+            if complete then
+                first=first or key
+                if total>0 then chosen=chosen or key end
+            end
+        end
+        chosen=chosen or first
+        if not chosen then return end
+        teams.source=chosen
+        teams.points=chosen=="points" or chosen=="base"
+        for _,row in ipairs(teams) do row.score=row[chosen] end
+        if session then
+            local msg="FFA scores source="..chosen.." "..table.concat(report," ")
+            if session.scoreReport~=msg then log(msg) session.scoreReport=msg end
+        end
+    end
+    table.sort(teams,function(a,b)
+        if a.score==b.score then return a.id<b.id end
+        return a.score>b.score
+    end)
+    return teams
+end
+function tri.foe(a,b) return tri.palette[a]~=nil and tri.palette[b]~=nil and a~=b end
+function tri.kind(id)
+    id=id:lower():gsub("_","")
+    if id:find("entry") or id:find("row") or id:find("member") or id:find("playercard") then return end
+    if id:find("scoreboardmatchprogress") then return "gun" end
+    if id:find("score") and (id:find("gun") or id:find("weapon") or id:find("wrist")) then return "gun" end
+    if id:find("scoreboard") and not id:find("team") and not id:find("player") then return "board" end
+    if id:find("matchscore") or id:find("teamscores") or id:find("scoredisplay") then return "gun" end
+end
+-- FFA only. Preserve the original map/status header above a single standings panel.
+function tri.standings(panel,teams,fresh,make,pin)
+    local index=0
+    local function cell(class,x,y,r,b)
+        local item
+        if fresh then
+            item=make(class)
+            pin(panel,item,x,y,r,b)
+        else item=panel:GetChildAt(index) end
+        index=index+1
+        return item
+    end
+    local function fill(x,y,r,b,color)
+        cell("Border",x,y,r,b):SetBrushColor(color)
+    end
+    local function text(x,y,r,b,value,left)
+        local scale=cell("ScaleBox",x,y,r,b)
+        local block
+        if fresh then
+            block=make("TextBlock")
+            scale:SetStretch(2)
+            block:SetJustification(left and 0 or 2)
+            block:SetColorAndOpacity({SpecifiedColor={R=1,G=.97,B=.93,A=1},ColorUseRule=0})
+            scale:SetContent(block)
+        else block=scale:GetContent() end
+        block:SetText(FText(tostring(value or "-")))
+    end
+    local gold={R=.94,G=.59,B=.18,A=1}
+    local dark={R=.022,G=.014,B=.018,A=1}
+    local odd={R=.034,G=.024,B=.029,A=1}
+    local highlight={R=.42,G=.225,B=.066,A=1}
+    fill(0,0,1,1,dark)
+    fill(.004,.006,.996,.012,gold)
+    fill(.004,.077,.996,.081,gold)
+    fill(.004,.987,.996,.993,gold)
+    text(.032,.018,.48,.07,"FREE-FOR-ALL",true)
+    local left={.543,.659,.764,.881, .992}
+    for i,title in ipairs({"Score","Kills","Deaths","Assists"}) do
+        text(left[i],.024,left[i+1]-.006,.069,title)
+    end
+    for i,t in ipairs(teams) do
+        local y=.083+(i-1)*.075
+        local a,b=y+.009,y+.066
+        fill(.005,y,.995,y+.075,t.mine and highlight or (i%2==1 and odd or dark))
+        text(.012,a,.068,b,i)
+        local img=cell("Image",.078,y+.002,.126,y+.073)
+        local loaded=t.icon and get(function()
+            local tex=StaticFindObject(t.icon)
+            if not valid(tex) then return false end
+            img:SetBrushFromTexture(tex,false)
+            return true
+        end)
+        img:SetVisibility(loaded and 3 or 2)
+        text(.078,a,.126,b,loaded and "" or (t.prof or "?"):sub(1,2):upper())
+        text(.142,a,.532,b,t.players[1].label,true)
+        text(left[1],a,left[2],b,t.points or t.base or t.score)
+        text(left[2],a,left[3],b,t.kills or t.slotKills)
+        text(left[3],a,left[4],b,t.deaths)
+        text(left[4],a,left[5],b,t.assists)
+    end
+end
+
+function tri.paint(widget,kind,teams,cache)
+    local tree=widget.WidgetTree
+    local root=tree.RootWidget
+    local id=name(widget)
+    local function make(c)
+        local x=StaticConstructObject(StaticFindObject("/Script/UMG."..c),tree)
+        assert(valid(x),c)
+        return x
+    end
+    local function pin(canvas,item,x,y,r,b)
+        local slot=canvas:AddChildToCanvas(item)
+        slot:SetAnchors({Minimum={X=x,Y=y},Maximum={X=r,Y=b}})
+        slot:SetOffsets({Left=0,Top=0,Right=0,Bottom=0})
+        return slot
+    end
+    local gun=kind=="gun"
+    local standings=teams.solo and not gun
+    local count=gun and 2 or 4
+    local key=cache[id]
+    local panel=key and get(function()return root:GetChildAt(key.index)end)
+    local fresh=not valid(panel) or name(panel)~=key.path
+    if fresh then
+        panel=make("CanvasPanel")
+        panel:SetVisibility(3)
+    end
+    if standings then tri.standings(panel,teams,fresh,make,pin) end
+    for i=1,(standings and 0 or count) do
+        local t=teams[i]
+        local color=teams.solo and {"",.02,.09,.15} or tri.palette[t.id]
+        local label=tostring(t.score)
+        if not gun then
+            label=color[1].."     "..label
+            for _,p in ipairs(t.players) do label=label.."\n"..p.label.."   "..math.floor(p.pts) end
+        end
+        local border,text
+        if fresh then
+            border=make("Border")
+            local x=((i-1)%2)*.5
+            local height=teams.solo and 1/6 or .5
+            local y=math.floor((i-1)/2)*height
+            pin(panel,border,x+.003,y+.003,x+.497,gun and .997 or y+height-.003)
+            local scale=make("ScaleBox")
+            text=make("TextBlock")
+            scale:SetStretch(2)
+            text:SetJustification(gun and 2 or 0)
+            scale:SetContent(text)
+            border:SetContent(scale)
+        else
+            border=panel:GetChildAt(i-1)
+            text=border:GetContent():GetContent()
+        end
+        border:SetBrushColor({R=color[2],G=color[3],B=color[4],A=1})
+        local ink=(not teams.solo and t.id>=2) and .005 or 1
+        text:SetColorAndOpacity({SpecifiedColor={R=ink,G=ink,B=ink,A=1},ColorUseRule=0})
+        text:SetText(FText(label))
+    end
+    if fresh then
+        local index=root:GetChildrenCount()
+        local class=short(name(root))
+        if class=="CanvasPanel" then pin(root,panel,0,standings and .155 or 0,1,1):SetZOrder(999)
+        elseif class=="Overlay" then
+            local slot=root:AddChildToOverlay(panel)
+            slot:SetHorizontalAlignment(0)
+            slot:SetVerticalAlignment(0)
+        else error("unsupported root "..class) end
+        cache[id]={index=index,path=name(panel)}
+        log("FFA "..kind.." installed "..id)
+    end
+    panel:SetVisibility(3)
+end
+function tri.ui(s,w,gs,pc,t)
+    if t<(s.uiTime or 0) then return end
+    s.uiTime=t+.5
+    s.views=s.views or {}
+    s.seen=s.seen or {}
+    local teams=s.balanced and tri.snapshot(w,gs,pc,s.ffa,s)
+    for _,widget in ipairs(list("UserWidget")) do
+        local id=name(widget)
+        local cls=short(id)
+        if not id:find("Default__",1,true) and same(widget,w) and get(function()return widget:IsVisible()end) then
+            local kind=tri.kind(cls)
+            if not s.seen[cls] then
+                s.seen[cls]=true
+                log("FFA widget "..cls.." root="..val(function()return short(name(widget.WidgetTree.RootWidget))end))
+            end
+            if kind and teams then
+                local ok,err=pcall(tri.paint,widget,kind,teams,s.views)
+                if not ok and not s.seen[cls.."!"] then
+                    s.seen[cls.."!"]=true log("FFA UI "..cls.." "..tostring(err))
+                end
+            elseif s.views[id] then
+                local k=s.views[id]
+                pcall(function()
+                    local panel=widget.WidgetTree.RootWidget:GetChildAt(k.index)
+                    if name(panel)==k.path then panel:SetVisibility(1) end
+                end)
+            end
+        end
+    end
+end
+function tri.pick(previous)
+    local pool={}
+    for _,v in ipairs(playlist) do
+        if eligible(v) and v.mode==modes[3] and (not previous or previous.map~=v.map) then
+            pool[#pool+1]={map=v.map,mode=v.mode,ffa=true,label=tri.ffaTitle.." "..v.map,trial=true}
+        end
+    end
+    return assert(pool[draw(#pool)])
+end
+-- Configure the local match instance only, before native team allocation.
+function tri.configure(s,gm,gs,phase)
+    if s.configured or not s.ffa or phase~="WaitingToStart" then return end
+    if gm.NumBots~=0 or gm.NumPlayers~=1 or gm.MaxTeams~=2 or gm.BotBackfillSize~=6 then return end
+    if get(function()return #gs.MatchTeamScoreList end)~=0 or get(function()return #gs.TeamSpawnPoolList end)~=0 then return end
+    s.configured=true
+    local ok,err=pcall(function()
+        local size,n=1,12
+        gm.BotBackfillSize=size
+        gm.MaxTeams=n
+        assert(gm.MaxTeams==n and gm.BotBackfillSize==size,"capacity readback failed")
+    end)
+    if not ok then
+        pcall(function()gm.MaxTeams=2 end)
+        pcall(function()gm.BotBackfillSize=6 end)
+    end
+    log("FFA pre-spawn settings applied="..tostring(ok).." "..tostring(err or ""))
+end
+function tri.poll(s,w,gm,gs,pc,t,phase)
+    tri.configure(s,gm,gs,phase)
+    if s.poll and t<s.poll and phase==s.lastPhase then return end
+    s.poll=t+1
+    s.lastPhase=phase
+    local counts={[0]=0,0,0,0}
+    if s.ffa then for k=4,11 do counts[k]=0 end end
+    local unknown,me=0,false
+    for _,p in ipairs(list("PlayerState")) do
+        if same(p,w) then
+            local k=get(function()return p:GetTeam()end)
+            if phase=="PreMatchCountdown" then k=get(function()return p:GetTeamOnNextSpawn()end) or k end
+            if counts[k] then counts[k]=counts[k]+1 else unknown=unknown+1 end
+            if name(p)==name(pc.PlayerState) then me=true end
+        end
+    end
+    local function length(key)return val(function()return #gs[key]end) end
+    local ok=false
+    if s.ffa then
+        ok=me and unknown==0 and gm.NumPlayers==1 and gm.NumBots==11 and gm.MaxTeams==12 and length("MatchTeamScoreList")=="12" and length("TeamSpawnPoolList")=="12"
+        for k=0,11 do ok=ok and counts[k]==1 end
+    end
+    local report=phase.." MaxTeams="..val(function()return gm.MaxTeams end).." backfill="..val(function()return gm.BotBackfillSize end)
+        .." bots="..tostring(gm.NumBots).." roster="..table.concat(counts,"/",0,s.ffa and 11 or 3).." unknown="..unknown
+        .." teams="..length("TeamList").." scores="..length("MatchTeamScoreList").." pools="..length("TeamSpawnPoolList")
+        .." balanced="..tostring(ok)
+    if report~=s.report then log((s.ffa and "FFA " or "FFA ")..report) s.report=report end
+    s.balanced=ok
+end
 local function choose(previous)
     local groups,available={},{}
     for _,item in ipairs(playlist) do
@@ -368,8 +698,11 @@ end
 local function travel(s,w,pc,t,v)
     local map="/Game/Maps/IronTurtle/"..v.map
     local opt="game=/Game/Gameplay/Core/GameModes/"..v.mode.."."..v.mode.."_C?DisableBots=0"
+
     if not s.travel then
-        remember(v)
+        tri.solo=v.ffa
+        tri.target=v.trial and v.map or nil
+        if not v.trial then remember(v) end
         s.travel=t
         log("request "..v.label)
         local ok,err=pcall(function() StaticFindObject("/Script/Engine.Default__GameplayStatics"):OpenLevel(w,FName(map),true,opt) end)
@@ -554,14 +887,14 @@ end
 local function finish(s,w,gs,pc,t)
     s.post=s.post or t
     local dt=t-s.post
-    if podium and dt>=5 and not s.shown then
+    if not s.trial and podium and dt>=5 and not s.shown then
         s.shown=true
         local ok,err=pcall(gallery,s,w,pc)
         if not ok then log("gallery error "..tostring(err):sub(-160)) end
     end
     if not rotate then return end
     if not pending then
-        pending={dest=choose(playlist[s.index]),from=s.index,stamp=wall()}
+        pending={dest=s.trial and tri.pick(playlist[s.index]) or choose(playlist[s.index]),from=s.index,stamp=wall()}
         log("rotation queued "..pending.dest.label)
     end
     local p=pending
@@ -765,11 +1098,12 @@ local function randomRoster(s,w,pc,t)
     if not valid(me) then return end
     local teams={[0]={},[1]={}}
     local reserved={[0]={},[1]={}}
+    if s.trial then teams[2]={} reserved[2]={} teams[3]={} reserved[3]={} end
     local n,foundMe=0,false
     for _,ps in ipairs(list("PlayerState")) do
         if same(ps,w) then
             local team=get(function() return ps:GetTeamOnNextSpawn() end)
-            if team~=0 and team~=1 then team=get(function() return ps:GetTeam() end) end
+            if not teams[team] then team=get(function() return ps:GetTeam() end) end
             if not teams[team] then return end
             local pick=nextPick(ps)
             if name(ps)==name(me) then
@@ -791,13 +1125,13 @@ local function randomRoster(s,w,pc,t)
     s.kits=catalog()
     local priority=shuffle({"VOD","Bones"})
     local first=draw(2)-1
-    local required={[0]={},[1]={}}
+    local required={[0]={},[1]={},[2]={},[3]={}}
     for i,id in ipairs(priority) do
         local k=(first+i-1)%2
         if reserved[k][id] then k=1-k end
         if s.kits[id] then required[k][id]=true end
     end
-    for k=0,1 do
+    for k=0,(s.trial and 3 or 1) do
         local pool,bots={},{}
         for _,b in ipairs(teams[k]) do
             if b.pick=="Vampire" or s.kits[b.pick] then bots[#bots+1]=b else reserved[k][b.pick]=true end
@@ -847,7 +1181,7 @@ local function finishSkills(s,w,t,flush)
                     else
                         local active,available
                         if task.quick then
-                            active=get(function() return pawn:IsQuickSkillActive() end)
+                            active=get(function() return pawn:IsQuickSkillActive(false) end)
                             available=get(function() return pawn:IsQuickSkillAvailable() end)
                         else
                             active=get(function() return pawn:IsDeploySkillActive() end)
@@ -865,7 +1199,7 @@ local function readySkill(p,quick)
     if quick then
         return get(function() return p:IsQuickSkillAvailable() end)==true
             and get(function() return p:CanUseQuickSkill() end)~=false
-            and get(function() return p:IsQuickSkillActive() end)~=true
+            and get(function() return p:IsQuickSkillActive(false) end)~=true
     end
     return get(function() return p:IsDeploySkillAvailable() end)==true
         and get(function() return p:CanUseDeploySkill() end)~=false
@@ -889,7 +1223,7 @@ local function botTactics(s,r,live,t)
     if not p or get(function() return p:CanUseSkills() end)==false then return end
     local target,distance
     for _,v in ipairs(live) do
-        if v.team==1-r.team and v.pos and v.h.body then
+        if tri.foe(r.team,v.team) and v.pos and v.h.body then
             local d=dist2(r.pos,v.pos)+(r.pos.Z-v.pos.Z)^2
             if d<4000^2 and (not distance or d<distance) then
                 local foe=botBody(v.c,v.h.body)
@@ -912,7 +1246,7 @@ local function botTactics(s,r,live,t)
     local hurt=type(hp)=="number" and type(max)=="number" and max>0 and hp<max*.55
     local prof=field(function() return r.ps:GetProfession() end)
     local close=distance<1300^2
-    local quick=readySkill(p,true)
+    local quick=not h.body:find("ARCL6_PlayerCharacter",1,true) and not h.body:find("Infiltrator_PlayerCharacter",1,true) and readySkill(p,true)
     local deploy=readySkill(p,false)
     if not h.readiness then
         log("AI combat "..r.id.." "..prof.." quick="..tostring(quick).." deploy="..tostring(deploy))
@@ -1026,7 +1360,7 @@ local function inspect(s,c,ps,human,t)
         s.history[key]=h
     end
     local team=get(function() return ps:GetTeam() end)
-    if team~=0 and team~=1 then team=get(function() return ps:GetTeamOnNextSpawn() end) end
+    if team~=0 and team~=1 and not (s.trial and tri.palette[team]) then team=get(function() return ps:GetTeamOnNextSpawn() end) end
     local pawn,n=ref(function() return c:K2_GetPawn() end)
     local r={ps=ps,c=c,id=h.id,h=h,human=human,team=team}
     if pawn and not spectator(n) and not dead(pawn) and get(function() return name(pawn:GetController()) end)==key then
@@ -1264,29 +1598,33 @@ end
 -- Keep only strings, never PlayerState, pawn or texture references.
 local function retainSpecialist(s,r)
     if r.human or not name(r.c):find("BotAIController",1,true)
-        or name(r.c.PlayerState)~=name(r.ps) or (r.team~=0 and r.team~=1) then return end
+        or name(r.c.PlayerState)~=name(r.ps) or not tri.palette[r.team] then return end
     local h,ps=r.h,r.ps
     local key=name(ps)
     if not s.kits and nextPick(ps)=="Vampire" then s.kits=catalog() end
     if not s.kits then return end
-    if h.pin and (h.pin.id=="Vampire" or h.pin.key~=key or h.pin.team~=r.team) then h.pin=nil end
+    s.spawnKits=s.spawnKits or {}
+    h.pin=s.spawnKits[key] or h.pin
+    if s.ffa and h.pin and tri.blocked(h.pin.id) then h.pin=nil s.spawnKits[key]=nil end
+    if h.pin and (h.pin.id=="Vampire" or h.pin.key~=key or h.pin.team~=r.team) then h.pin=nil s.spawnKits[key]=nil end
     if r.live and h.body and h.lastSpawn~=h.body then
         local id=field(function()return ps:GetProfession()end)
         local model=id=="VOD" and "Profession8" or id
         if h.body:find(model.."_PlayerCharacter",1,true) then
-            if not h.pin and (id=="VOD" or id=="Bones") and s.kits[id] then
+            if not h.pin and id~="Vampire" and not (s.ffa and tri.blocked(id)) and s.kits[id] then
                 local layout=field(function()return ps:GetWeaponLayout()end)
                 local skin=field(function()return ps:GetSkin()end)
                 if layout:sub(1,#id+1)~=id.."-" or skin:sub(1,#id+1)~=id.."-" then return end
                 h.pin={id=id,key=key,layout=layout,skin=skin,team=r.team}
+                s.spawnKits[key]=h.pin
             end
             h.lastSpawn=h.body
             h.displayId=id
-            if h.pin then log("AI respawn "..r.id.." expected="..h.pin.id.." active="..id) end
+            if h.pin then log("AI respawn "..r.id.." expected="..h.pin.id.." active="..id.." expectedSkin="..h.pin.skin.." actualSkin="..field(function()return ps:GetSkin()end)) end
         end
     elseif not r.live then h.lastSpawn=nil end
     local pin=h.pin
-    if not pin and nextPick(ps)=="Vampire" then
+    if not s.ffa and not pin and nextPick(ps)=="Vampire" then
         local current=field(function()return ps:GetProfession()end)
         local id=current~="Vampire" and s.kits[current] and current or nil
         if not id then
@@ -1306,6 +1644,27 @@ local function retainSpecialist(s,r)
     local pick=nextPick(ps)
     if not pick or pick=="None" then return end
     assignBot(s,{ps=ps,pick=pick,key=key,team=r.team,pin=pin},pin.id)
+end
+-- Check pending loadouts between tactical scans, including the death window.
+function tri.keepSkins(s,w,pc)
+    if not s.kits then return end
+    s.skinHistory=s.skinHistory or {}
+    for _,ps in ipairs(list("PlayerState")) do
+        if same(ps,w) and name(ps)~=name(pc.PlayerState) then
+            local c=ref(function()return ps:GetOwner()end)
+            if c and name(c):find("BotAIController",1,true) and same(c,w) and name(c.PlayerState)==name(ps) then
+                local key=name(ps)
+                local h=s.skinHistory[key] or {}
+                s.skinHistory[key]=h
+                local pawn=ref(function()return c:K2_GetPawn()end)
+                h.body=pawn and not dead(pawn) and name(pawn) or nil
+                local team=get(function()return ps:GetTeam()end)
+                if not tri.palette[team] then team=get(function()return ps:GetTeamOnNextSpawn()end) end
+                local ok,err=pcall(retainSpecialist,s,{ps=ps,c=c,team=team,id=short(key),h=h,live=h.body~=nil})
+                if not ok and not h.warn then log("AI skin restore error "..tostring(err)) h.warn=true end
+            end
+        end
+    end
 end
 local function portraits(s,rows,w)
     if not s.kits then return end
@@ -1458,6 +1817,18 @@ local function setupCard(ui,rec,a,n,idx)
             rec.slot=n-1
         end
     end
+    a,n=array(ui)
+    -- Put the extra card immediately left of slot zero. On widget reuse
+    -- the first two rows and the last row already carry the same art.
+    if rec.slot==0 and n>=3 then
+        if rowAt(a,n)~=id or first~=id then
+            pcall(function() a[n+1]=FName(id) end)
+            a,n=array(ui)
+        end
+        if a and rowAt(a,n)==id then
+            rec.ffa=n-1
+        end
+    end
     rec.size=n
     rec.ready=false
     rec.open=true
@@ -1505,7 +1876,8 @@ local function refreshCard(ui,rec)
     end
     for _,c in ipairs(cards) do
         local item=c.item
-        local offline=(idx+c.delta)%n==rec.slot
+        local solo=(idx+c.delta)%n==rec.ffa
+        local offline=solo or (idx+c.delta)%n==rec.slot
         if c.id and c.row~=c.id and (rec.open or offline) then
             local ok,err=pcall(function() item:SetPlaylist(FName(c.id)) end)
             if not ok then note(rec,"SetPlaylist",err) end
@@ -1523,16 +1895,18 @@ local function refreshCard(ui,rec)
             end
         end
         if offline then
-            local h=writeText(rec,"title",item.Title,OFFLINE)
-            local d=writeText(rec,"description",item.Description,DESCRIPTION)
+            local h=writeText(rec,"title",item.Title,solo and tri.ffaTitle or OFFLINE)
+            local d=writeText(rec,"description",item.Description,solo and tri.ffaDesc or DESCRIPTION)
             if c.delta==0 then note(rec,"offline labels","title="..tostring(h).." description="..tostring(d)) end
         elseif c.id==rec.id then
+            if displayText(item.Title)==tri.ffaTitle then writeText(rec,"title",item.Title,rec.title) end
+            if displayText(item.Description)==tri.ffaDesc then writeText(rec,"description",item.Description,rec.description) end
             if displayText(item.Title)==OFFLINE then writeText(rec,"title",item.Title,rec.title) end
             if displayText(item.Description)==DESCRIPTION then writeText(rec,"description",item.Description,rec.description) end
         end
     end
     rec.open=false
-    if idx==rec.slot then
+    if idx==rec.slot or idx==rec.ffa then
         rec.changed=true
         local changed=buttonText(rec,ui.JoinButton,START)
         if rec.buttonOK~=changed then log("Start Game label="..tostring(changed)) rec.buttonOK=changed end
@@ -1549,7 +1923,7 @@ local function selected(ui,rec)
     local a,n,idx=array(ui)
     local detail="index="..tostring(idx).." title="..normalize(displayText(item.Title))
     -- A translated or repainted label must never decide which action runs.
-    return rec~=nil and not rec.closed and a~=nil and rec.slot==idx and n==rec.size
+    return rec~=nil and not rec.closed and a~=nil and (rec.slot==idx or rec.ffa==idx) and n==rec.size
         and rowAt(a,idx+1)==rec.id and get(function() return ui.bSlideAnimPlaying end)~=true,detail
 end
 local function localLobby(w,gm,pc)
@@ -1568,7 +1942,7 @@ local function armClick(ui,source)
         if not state.widgets[key] or not state.widgets[key].bound then return end
         local isOffline,detail=selected(ui,state.widgets[key])
         log("Join "..source.." "..detail.." offline="..tostring(isOffline))
-        if isOffline then state.request=source end
+        if isOffline then state.ffa=ui.CurrentPlaylistIndex==state.widgets[key].ffa state.request=source end
     end)
     state.busy=false
     if not ok then log("terminal read error "..tostring(err):sub(-120)) end
@@ -1677,7 +2051,7 @@ local function vestRecovery(state,now)
         vest.online=false
         state.vestReady=false
         state.vestCheck=vest.check
-        state.shots=nil
+        if not (state.shots and state.shots.cameraActive) then state.shots=nil end
         if now-vest.failedSince>=2 then
             vest.needsBeat=true
             if okLib and not vest.tried then
@@ -1736,6 +2110,8 @@ local function lobbyTick(w,gm,pc,gs)
     local now=get(function() return gs:GetServerWorldTimeSeconds() end) or get(function() return os.time() end)
     if not now then return true end
     if not terminal or terminal.key~=name(pc) or now<terminal.time then
+        tri.solo=nil
+        tri.target=nil
         terminal={key=name(pc),time=now,widgets={},nextLog=now+6}
         log(pending and "Social Lobby loaded after match" or "Social Lobby ready. Waiting for Offline Mode / Start Game.")
     end
@@ -1761,7 +2137,8 @@ local function lobbyTick(w,gm,pc,gs)
     if state.request then
         local source=state.request
         state.request=nil
-        state.dest=chooseJoin(recall())
+        state.dest=state.ffa and tri.pick() or chooseJoin(recall())
+        state.ffa=nil
         log("offline join via "..source.." -> "..state.dest.label)
         local stopped=pcall(function() pc:StopMatchmaking() end)
         log("StopMatchmaking call="..tostring(stopped))
@@ -2032,6 +2409,856 @@ end
 -- Recoil applies to held weapons of the current local pawn, independent of class.
 -- Front and rear are separate legacy 4 x 5 panels. Angles are positive
 -- clockwise, with zero at the local character's chest.
+-- Cosmetic only. No gameplay smoke grenades, damage or sight blockers.
+local smoke=(function()
+    local api={fog=true}
+    local function near(a,b,r)
+        return math.abs(a.Z-b.Z)<300 and dist2(a,b)<=r*r
+    end
+    local function asset(s,t,kind)
+        local path=s.smokePaths and s.smokePaths[kind]
+        local ps=path and ref(function()return StaticFindObject(path)end)
+        if ps then return ps end
+        if t<(s.smokeRetry or 0) then return end
+        s.smokeRetry=t+20
+        local best={blast=0,gun=0}
+        s.smokePaths={}
+        for _,v in ipairs(list("ParticleSystem")) do
+            local id=name(v)
+            local n=id:lower():match("%.([^%.]+)$") or ""
+            if (n:find("smoke") or n:find("smokey") or n:find("haze")) and not
+                (n:find("fire") or n:find("flash") or n:find("spark") or n:find("flame") or n:find("debris")
+                or n:find("trail") or n:find("heal") or n:find("poison") or n:find("toxic") or n:find("menu")) then
+                local p=id:match("^ParticleSystem (/.+)$")
+                local dark=n:find("dark") or n:find("black") or n:find("soot")
+                local light=n:find("gun") or n:find("muzzle") or n:find("haze") or n:find("wispy")
+                for _,k in ipairs({"blast","gun"}) do
+                    local score=2+((n:find("loop") or n:find("ambient")) and 2 or 0)
+                    if k=="blast" then score=score+(dark and 6 or light and -1 or 0)
+                    else
+                        score=score+(light and 6 or dark and -1 or 0)
+                        if n:find("soft") or n:find("cloud") or n:find("billow") or n:find("haze") then score=score+10 end
+                        if n:find("attached") or n:find("muzzle") then score=score-1 end
+                    end
+                    if p and score>best[k] then best[k]=score s.smokePaths[k]=p end
+                end
+            end
+        end
+        log("Smoke templates blast="..tostring(s.smokePaths.blast).." gun="..tostring(s.smokePaths.gun))
+        path=s.smokePaths[kind]
+        return path and ref(function()return StaticFindObject(path)end)
+    end
+    local function resolve(path,w)
+        local a=ref(function()return StaticFindObject(path)end)
+        if a and same(a,w) then return a end
+    end
+    local function smooth(x)
+        x=math.max(0,math.min(1,x))
+        return x*x*(3-2*x)
+    end
+    -- One batch of curved, soft-edged puffs. UV tiles encode the opacity
+    -- envelope so particle parameters need not be exposed by the game.
+    local function seed(c,w,t,j)
+        local phase=j*2.39996+c.born*.3+t*.07
+        local radius=2350*math.sqrt(((j*13)%29)/29)
+        local x,y=radius*math.cos(phase),radius*math.sin(phase)
+        local hit,clear={},{R=0,G=0,B=0,A=0}
+        local ok=get(function()
+            return StaticFindObject("/Script/Engine.Default__KismetSystemLibrary"):LineTraceSingle(w,
+                {X=c.X+x,Y=c.Y+y,Z=c.Z+130},{X=c.X+x,Y=c.Y+y,Z=c.Z-450},0,false,{},0,hit,true,clear,clear,0)
+        end)
+        local floor=ok and hit.ImpactPoint and hit.ImpactPoint.Z-c.Z or -90
+        if ok==false then x,y=x*.25,y*.25 end
+        c.parts[j]={x=x,y=y,z=floor,born=t,life=7+(j%5)*.55,phase=phase}
+    end
+    local function animate(c,t,mesh,eye,init)
+        local v,idx,uv,n={},{},{},{}
+        for j=1,28 do
+            local p=c.parts[j]
+            local age=t-p.born
+            local a=math.max(0,math.min(1,age/p.life))
+            local x,y=p.x+95*a,p.y+45*math.sin(p.phase+2*a)
+            local dx,dy=eye.X-c.X-x,eye.Y-c.Y-y
+            local d=math.max(1,math.sqrt(dx*dx+dy*dy))
+            dx,dy=dx/d,dy/d
+            local alpha=smooth(age/1.9)*smooth((p.life-age)/3)*smooth((d-155)/390)
+            local k=math.floor(15*alpha*(c.density or (7/15))+.5)
+            local r=(620+85*math.sin(p.phase))*(1+.25*a)
+            local h=r
+            local base=#v
+            for b=0,12 do
+                local angle=b*math.pi/6
+                local u=b==0 and 0 or math.cos(angle)
+                local z=b==0 and 0 or math.sin(angle)
+                local bend=b==0 and r*.23 or 0
+                v[#v+1]={X=x-dy*r*u+dx*bend,Y=y+dx*r*u+dy*bend,Z=p.z+h+145*a+h*z}
+                n[#n+1]={X=dx,Y=dy,Z=0}
+                uv[#uv+1]={X=(k%4+.5+.49*u)/4,Y=(math.floor(k/4)+.5-.49*z)/4}
+                if init and b>0 then
+                    local next=base+b%12+1
+                    for _,i in ipairs({base,base+b,next,base,next,base+b}) do idx[#idx+1]=i end
+                end
+            end
+        end
+        if init then mesh:CreateMeshSection(0,v,idx,n,uv,{},{},false)
+        else mesh:UpdateMeshSection(0,v,n,uv,{},{}) end
+    end
+    local function drift(s,w,c,t,eye)
+        local mesh=resolve(c.mesh,w)
+        if not mesh then
+            local actor=assert(resolve(c.path,w),"cloud actor missing")
+            mesh=assert(ref(function()return actor:GetComponentByClass(StaticFindObject("/Script/ProceduralMeshComponent.ProceduralMeshComponent"))end))
+        end
+        for j,p in ipairs(c.parts) do
+            if j<=c.target and t-p.born>=p.life and t-c.last<1.6 then seed(c,w,t,j) end
+        end
+        -- Count every recent round, independently of the cloud refresh cooldown.
+        local rounds=0
+        for _,zone in ipairs(s.fireZones or {}) do
+            for _,shot in ipairs(zone.shots) do
+                if t>=shot.time and t-shot.time<=3 and near(c,shot,2500) then
+                    rounds=rounds+shot.n
+                end
+            end
+        end
+        local target=math.min(15,7+math.floor(math.max(0,rounds-5)/3))/15
+        c.densityTarget=target
+        local prev=c.density or (7/15)
+        local dt=math.max(0,t-(c.densityAt or c.born))
+        local tau=target>prev and .55 or 1.65
+        c.density=prev+(target-prev)*(1-math.exp(-dt/tau))
+        c.densityAt=t
+        c.rounds=rounds
+        animate(c,t,mesh,eye or c,false)
+    end
+    local function expire(c,w)
+        if c.kind=="gun" then
+            local actor=resolve(c.path,w)
+            if actor then pcall(function()actor:K2_DestroyActor()end) end
+        end
+    end
+    local function haze(s,w,t,z)
+        local clouds=s.clouds or {}
+        s.clouds=clouds
+        local count=0
+        for _,c in ipairs(clouds) do
+            if c.kind=="gun" and c.ends>t then
+                count=count+1
+                if near(c,z,2500) then
+                    local actor=resolve(c.path,w)
+                    if actor then
+                        c.last=t
+                        local target=math.min(28,c.target+4)
+                        for j=c.target+1,target do seed(c,w,t+(j-c.target)*.09,j) end
+                        c.target=target
+                        c.ends=t+11
+                        actor:SetLifeSpan(11)
+                        return
+                    end
+                end
+            end
+        end
+        if count>=2 or t<(s.fogRetry or 0) then return end
+        local base=StaticFindObject("/Game/VFX/MaterialInstances/MI_FB_DirtHit1_2x4.MI_FB_DirtHit1_2x4")
+        assert(valid(base),"haze material unavailable")
+        local tex=s.hazeTex and StaticFindObject(s.hazeTex)
+        if not valid(tex) then
+            local lib=StaticFindObject("/Script/Engine.Default__KismetRenderingLibrary")
+            local dir=get(function()return debug.getinfo(1,"S").source:match("^@(.+[/\\])main%.lua$")end)
+            for _,folder in ipairs({dir or "","ue4ss/Mods/CanalProbe/scripts/","Mods/CanalProbe/scripts/"}) do
+                tex=ref(function()return lib:ImportFileAsTexture2D(w,FString(folder.."Haze.png"))end)
+                if tex then break end
+            end
+            assert(valid(tex),"Haze.png missing")
+            s.hazeTex=name(tex):match("^%S+ (/.+)$")
+        end
+        local p={X=z.X,Y=z.Y,Z=z.Z}
+        local zero={Pitch=0,Yaw=0,Roll=0}
+        local actor=w:SpawnActor(StaticFindObject("/Script/Engine.StaticMeshActor"),p,zero)
+        actor:SetLifeSpan(11)
+        actor:SetActorEnableCollision(false)
+        local tr=StaticFindObject("/Script/Engine.Default__KismetMathLibrary"):MakeTransform(p,zero,{X=1,Y=1,Z=1})
+        local mesh=actor:AddComponentByClass(StaticFindObject("/Script/ProceduralMeshComponent.ProceduralMeshComponent"),true,tr,false)
+        mesh:SetMobility(2)
+        mesh:SetCollisionEnabled(0)
+        mesh:SetCastShadow(false)
+        mesh:SetMaterial(0,base)
+        local mid=mesh:CreateDynamicMaterialInstance(0,base,FName("None"))
+        mid:SetTextureParameterValue(FName("BaseColorAlpha"),tex)
+        assert(name(mid:K2_GetTextureParameterValue(FName("BaseColorAlpha")))==name(tex),"haze texture rejected")
+        local c={path=assert(name(actor):match("^%S+ (/.+)$")),mesh=assert(name(mesh):match("^%S+ (/.+)$")),
+            parts={},target=20,kind="gun",X=p.X,Y=p.Y,Z=p.Z,born=t,last=t,ends=t+11}
+        for j=1,28 do
+            if j<=20 then seed(c,w,t+(j-1)*.075,j)
+            else c.parts[j]={x=0,y=0,z=0,phase=0,life=8,born=math.huge} end
+        end
+        animate(c,t,mesh,s.eye or c,true)
+        clouds[#clouds+1]=c
+        if not s.fogLogged then log("Firefight smoke active rounds="..z.total.." threshold=5") s.fogLogged=true end
+    end
+    local function emit(s,w,t,pos,kind)
+        if s.travel or s.switching or s.post or t<(s.smokeFailed or 0) then return end
+        local clouds=s.clouds or {}
+        s.clouds=clouds
+        local blast=kind=="blast"
+        local duration=12
+        local ps=asset(s,t,kind)
+        if not ps then return end
+        local cls=ref(function()return StaticFindObject("/Script/Engine.Emitter")end)
+        if not cls then return end
+        local origin={X=pos.X,Y=pos.Y,Z=pos.Z+(blast and 6 or 32)}
+        local actor=ref(function()return w:SpawnActor(cls,origin,{Pitch=0,Yaw=0,Roll=0})end)
+        if not actor then return end
+        local ok,err=pcall(function()
+            actor:SetLifeSpan(duration)
+            actor:SetActorEnableCollision(false)
+            local comp=assert(ref(function()return actor.ParticleSystemComponent end),"missing particle component")
+            local path=assert(name(actor):match("^%S+ (/.+)$"),"invalid emitter")
+            local width=blast and .85 or 1.35
+            actor:SetActorScale3D({X=width,Y=width,Z=blast and 1.15 or .52})
+            pcall(function()actor.bDestroyOnSystemFinish=false end)
+            pcall(function()comp.bAutoDestroy=false end)
+            comp:SetTemplate(ps)
+            local shade=blast and .065 or .39
+            local color={R=shade,G=shade,B=shade*(blast and .96 or 1.04),A=blast and .63 or .23}
+            for _,k in ipairs({"Color","SmokeColor","Smoke Color","ParticleColor","Tint"}) do
+                pcall(function()comp:SetColorParameter(FName(k),color)end)
+            end
+            pcall(function()comp:SetFloatParameter(FName("Opacity"),color.A)end)
+            pcall(function()comp:Activate(true)end)
+            clouds[#clouds+1]={path=path,kind=kind,X=pos.X,Y=pos.Y,Z=pos.Z,ends=t+duration,check=t+.65}
+            if not s["smoke_"..kind] then log("Smoke active "..kind.." seconds="..duration) s["smoke_"..kind]=true end
+        end)
+        if not ok then
+            pcall(function()actor:K2_DestroyActor()end)
+            s.smokeFailed=t+20
+            log("Smoke unavailable "..tostring(err):sub(-130))
+        end
+    end
+    function api.blast(s,w,t,p) emit(s,w,t,p,"blast") end
+    function api.tick(s,w,t)
+        local clouds=s.clouds
+        if not clouds or t<(s.nextSmoke or 0) then return end
+        s.nextSmoke=t+.12
+        local eye=get(function()return controller(false).PlayerCameraManager:GetCameraLocation()end) or s.eye
+        for i=#clouds,1,-1 do
+            local c=clouds[i]
+            if t>=c.ends then expire(c,w) table.remove(clouds,i)
+            elseif c.kind=="gun" then
+                local ok,err=pcall(drift,s,w,c,t,eye)
+                if not ok and not s.fogError then s.fogError=true log("Firefight emitter error "..tostring(err):sub(-150)) end
+            elseif c.ends-t<=2 then
+                local actor=resolve(c.path,w)
+                if actor then
+                    local comp=actor.ParticleSystemComponent
+                    local level=smooth((c.ends-t)/2)
+                    if not c.fading then
+                        c.fading=true
+                        pcall(function()comp:Deactivate()end)
+                    end
+                    pcall(function()comp:SetFloatParameter(FName("Opacity"),.63*level)end)
+                    local k=math.max(.001,math.sqrt(level))
+                    pcall(function()actor:SetActorScale3D({X=.85*k,Y=.85*k,Z=1.15*k})end)
+                end
+            elseif t>=c.check then
+                c.check=t+.65
+                local actor=resolve(c.path,w)
+                if not actor then table.remove(clouds,i)
+                elseif c.ends-t>.25 then
+                    local comp=actor.ParticleSystemComponent
+                    if valid(comp) and comp:IsActive()==false then comp:Activate(true) end
+                end
+            end
+        end
+    end
+    function api.record(s,w,t,pos,count)
+        if not api.fog then return end
+        local zones=s.fireZones or {}
+        s.fireZones=zones
+        local zone
+        for i=#zones,1,-1 do
+            local z=zones[i]
+            if t-z.last>3 or t<z.last then table.remove(zones,i)
+            elseif near(z,pos,800) then zone=z end
+        end
+        if not zone then
+            zone={X=pos.X,Y=pos.Y,Z=pos.Z,shots={},total=0}
+            zones[#zones+1]=zone
+        end
+        local q=zone.shots
+        while q[1] and t-q[1].time>3 do zone.total=zone.total-table.remove(q,1).n end
+        zone.last=t
+        q[#q+1]={time=t,n=count,X=pos.X,Y=pos.Y,Z=pos.Z}
+        zone.total=zone.total+count
+        for _,k in ipairs({"X","Y","Z"}) do
+            local sum=0
+            for _,shot in ipairs(q) do sum=sum+shot[k]*shot.n end
+            zone[k]=sum/zone.total
+        end
+        local active=false
+        for _,c in ipairs(s.clouds or {}) do
+            if c.kind=="gun" and t<c.ends and near(c,zone,2500) then active=true break end
+        end
+        if (active or zone.total>=5) and t>=(zone.next or 0) then
+            zone.next=t+1
+            if not (s.travel or s.switching or s.post) then
+                local ok,err=pcall(haze,s,w,t,zone)
+                if not ok then s.fogRetry=t+10 log("Firefight haze error "..tostring(err):sub(-155)) end
+            end
+        end
+    end
+    function api.combat(s,w,t,rows)
+        if not api.fog then return end
+        for _,r in ipairs(rows) do if r.human then s.eye=r.pos break end end
+        api.tick(s,w,t)
+        if t<(s.smokeSample or 0) then return end
+        s.smokeSample=t+.24
+        local last=s.smokeAmmo or {}
+        local now={}
+        s.smokeAmmo=now
+        for _,r in ipairs(rows) do
+            local p=ref(function()return r.c:K2_GetPawn()end)
+            if p and r.pos then
+                local seen={}
+                for _,slot in ipairs({1,4,3}) do
+                    local gun=ref(function()return p:GetWeaponInAttachSlot(slot)end)
+                    local id=gun and name(gun)
+                    if id and not seen[id] and not id:lower():find("heal") and get(function()return gun:GetHolstered()end)~=true then
+                        seen[id]=true
+                        local ammo=get(function()return gun:GetAmmoInClip()end)
+                        if type(ammo)~="number" then ammo=get(function()return gun.WeaponAmmoComp:GetCurrentAmmoInClip()end) end
+                        if type(ammo)=="number" and ammo>=0 then
+                            local old=last[id]
+                            now[id]={n=ammo,t=t,pawn=name(p)}
+                            if old and t>old.t and t-old.t<=2.75 and old.pawn==name(p) and old.n>ammo and old.n-ammo<=60 then
+                                api.record(s,w,t,r.pos,old.n-ammo)
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return api
+end)()
+local cameraFX=(function()
+    local fx={enabled=false}
+    fx.bullets=true
+    fx.blood=true
+    fx.footprints=true
+    fx.blasts=true
+
+    fx.impactScale=15/6
+    local power={smg=.15,pistol=.24,rifle=.32,machine=.39,cannon=.56,shotgun=.72,
+        sniper=.78,launcher=.86,beam=.12,energy=.30,crossbow=.22,bow=0}
+    function fx.queue(rec,level)
+        if fx.enabled and level>0 then rec.kick=math.max(rec.kick or 0,level) end
+    end
+    function fx.shot(rec,kind) fx.queue(rec,power[kind] or .26) end
+    -- Only alter a private material on a mod-created decal.
+    local function craterSkin(state,w,decal,base)
+        if state.craterMID then
+            local mid=ref(function()return StaticFindObject(state.craterMID)end)
+            if mid then decal:SetDecalMaterial(mid) return end
+            state.craterMID=nil
+        end
+        if state.craterTried==name(base) then return end
+        state.craterTried=name(base)
+        local mid=decal:CreateDynamicMaterialInstance()
+        if not valid(mid) then return end
+        local keys,seen={},{}
+        local function add(key)
+            if not key or seen[key] then return end
+            seen[key]=true
+            local n=key:lower():gsub("[^%w]","")
+            if n:find("norm") or n:find("rough") or n:find("metal") or n:find("noise") or n:find("detail") then return end
+            local param=FName(key)
+            local old=ref(function()return mid:K2_GetTextureParameterValue(param)end)
+            if old and not name(old):lower():find("normal") then keys[#keys+1]={param,key} end
+        end
+        pcall(function()
+            base.TextureParameterValues:ForEach(function(_,v)
+                local key=v:get().ParameterInfo.Name:ToString()
+                if key:lower():find("decal") or key:lower():find("color") or key:lower():find("diffuse")
+                    or key:lower():find("albedo") or key:lower():find("opacity") or key:lower():find("texture") then add(key) end
+            end)
+        end)
+        for _,key in ipairs({"DecalTexture","Decal Texture","Decal","BaseColor","Base Color","Diffuse","DiffuseTexture","Albedo","ColorTexture","Texture","Texture2D","OpacityMask","Opacity Texture","ImpactTexture","ScorchTexture","T_Decal","DecalMask"}) do add(key) end
+        if #keys==0 then log("Crater fallback: no exposed texture on "..name(base)) return end
+        local file="ue4ss/Mods/CanalProbe/scripts/Crater.png"
+        local dir=get(function()return debug.getinfo(1,"S").source:match("^@(.+[/\\])main%.lua$")end)
+        if dir then file=dir.."Crater.png" end
+        local lib=StaticFindObject("/Script/Engine.Default__KismetRenderingLibrary")
+        local tex=lib:ImportFileAsTexture2D(w,FString(file))
+        if not valid(tex) then log("Crater fallback: PNG import failed") return end
+        local changed=0
+        for _,pair in ipairs(keys) do
+            mid:SetTextureParameterValue(pair[1],tex)
+            if name(mid:K2_GetTextureParameterValue(pair[1]))==name(tex) then changed=changed+1 end
+        end
+        if changed>0 then
+            state.craterMID=name(mid):match("^%S+ (/.+)$")
+            log("Crater texture applied slots="..changed.." material="..name(base))
+        else log("Crater fallback: texture rejected") end
+    end
+    -- Each group owns independent physics spheres with lightweight visual children.
+    -- Only paths and timestamps survive a game-thread callback.
+    local function chipMaterial(s)
+        if s.chipMat then
+            local m=ref(function()return StaticFindObject(s.chipMat)end)
+            if m then return m end
+        end
+        local best,score,slot=nil,-1,nil
+        for _,mat in ipairs(list("MaterialInstanceConstant")) do
+            local id=name(mat)
+            local n=id:lower():match("%.([^%.]+)$") or ""
+            local stone=n:find("rock") or n:find("stone") or n:find("asphalt") or n:find("concrete")
+            if (stone or n:find("sand") or n:find("gravel") or n:find("dirt") or n:find("brick") or n:find("cliff"))
+                and not (n:find("rocket") or n:find("glass") or n:find("emiss") or id:lower():find("decal")) then
+                local key
+                pcall(function()
+                    mat.TextureParameterValues:ForEach(function(_,v)
+                        local k=v:get().ParameterInfo.Name:ToString()
+                        local a=k:lower():gsub("[^%w]","")
+                        if not key and (a:find("basecolor") or a:find("albedo") or a:find("diffuse") or a=="color" or a=="colormap" or a=="texture")
+                            and not (a:find("detail") or a:find("mask") or a:find("normal")) then key=k end
+                    end)
+                end)
+                local dark=n:find("black") or n:find("charcoal") or n:find("dark")
+                local rank=(key and 8 or 0)+(stone and 1 or 0)+(dark and 0 or 3)
+                if rank>score then score,best,slot=rank,id:match("^%S+ (/.+)$"),key end
+                if rank==12 then break end
+            end
+        end
+        s.chipMat,s.chipSlot,s.noRockSlot,s.rockSlot=best,slot,nil,nil
+        return best and ref(function()return StaticFindObject(best)end)
+    end
+    local function chipShape(mesh,r,j)
+        local v,i,n,u={},{},{},{}
+        local function face(a,b,c)
+            local x,y,z=b.X-a.X,b.Y-a.Y,b.Z-a.Z
+            local d,e,f=c.X-a.X,c.Y-a.Y,c.Z-a.Z
+            local h,k,l=y*f-z*e,z*d-x*f,x*e-y*d
+            local len=math.sqrt(h*h+k*k+l*l)
+            local first=#v
+            for _,p in ipairs({a,b,c}) do
+                v[#v+1]=p
+                n[#n+1]={X=h/len,Y=k/len,Z=l/len}
+                u[#u+1]={X=.5+.13*math.cos(j)+p.X/(4*r),Y=.5+.19*math.sin(j)+p.Y/(4*r)}
+            end
+            for _,off in ipairs({0,2,1}) do i[#i+1]=first+off end
+        end
+        local top={X=.23*r,Y=-.17*r,Z=r}
+        local low={X=-.1*r,Y=.08*r,Z=-.92*r}
+        local upper,lower={},{}
+        for b=1,10 do
+            local a=b*math.pi*.2
+            local radius=r*(1+.17*math.sin(j*3+b*7)+.09*math.cos(b*4+j))
+            upper[b]={X=radius*1.2*math.cos(a),Y=radius*.91*math.sin(a),Z=r*(.39+.14*math.sin(b*3+j))}
+            lower[b]={X=radius*1.12*math.cos(a+.22),Y=radius*.87*math.sin(a+.22),Z=r*(-.38+.13*math.cos(b*2+j))}
+        end
+        for b=1,10 do
+            local k=b%10+1
+            face(top,upper[b],upper[k])
+            face(upper[b],lower[b],upper[k])
+            face(upper[k],lower[b],lower[k])
+            face(low,lower[k],lower[b])
+        end
+        mesh:CreateMeshSection(0,v,i,n,u,{},{},false)
+        assert(mesh:GetNumSections()>0,"empty rock")
+    end
+    local function textureRock(s,w,mid,shared)
+        if s.noRockSlot then return end
+        if not s.rockSlot then
+            for _,key in ipairs({s.chipSlot or "Base_Color","BaseColor","Base Color","BaseColorTexture","Base Color Texture","Albedo","AlbedoTexture","Diffuse","Diffuse Texture","DiffuseTexture","ColorTexture","Texture","Texture2D"}) do
+                local old=ref(function()return mid:K2_GetTextureParameterValue(FName(key))end)
+                if old and not name(old):lower():find("normal") then s.rockSlot=key break end
+            end
+            if not s.rockSlot then s.noRockSlot=true log("Rock texture using mineral tint fallback") return end
+        end
+        local tex=shared or (s.rockTexture and ref(function()return StaticFindObject(s.rockTexture)end))
+        if not tex then
+            local dir=get(function()return debug.getinfo(1,"S").source:match("^@(.+[/\\])main%.lua$")end)
+            local lib=StaticFindObject("/Script/Engine.Default__KismetRenderingLibrary")
+            local rel="ue4ss/Mods/CanalProbe/scripts/Rock.png"
+            local paths={rel,"Mods/CanalProbe/scripts/Rock.png"}
+            local root=get(function()return StaticFindObject("/Script/Engine.Default__KismetSystemLibrary"):GetProjectDirectory()end)
+            if type(root)=="string" then table.insert(paths,1,root.."/Binaries/Win64/"..rel) end
+            if dir then table.insert(paths,1,dir.."Rock.png") end
+            for _,path in ipairs(paths) do
+                tex=ref(function()return lib:ImportFileAsTexture2D(w,FString(path))end)
+                if tex then break end
+            end
+            if not valid(tex) then s.noRockSlot=true log("Rock texture import unavailable") return end
+            s.rockTexture=name(tex):match("^%S+ (/.+)$")
+        end
+        local k=FName(s.rockSlot)
+        mid:SetTextureParameterValue(k,tex)
+        if name(mid:K2_GetTextureParameterValue(k))==name(tex) then
+            if not s.rockBound then log("Rock texture applied "..s.rockSlot) s.rockBound=true end
+            return tex
+        end
+    end
+    local function launchChips(s,w,pos,t)
+        local groups=s.chipGroups or {}
+        s.chipGroups=groups
+        local sys=StaticFindObject("/Script/Engine.Default__KismetSystemLibrary")
+        local mathlib=StaticFindObject("/Script/Engine.Default__KismetMathLibrary")
+        local sphere=StaticFindObject("/Script/Engine.SphereComponent")
+        local proc=StaticFindObject("/Script/ProceduralMeshComponent.ProceduralMeshComponent")
+        assert(valid(proc) and valid(sphere),"physics components unavailable")
+        local hit={}
+        local clear={R=0,G=0,B=0,A=0}
+        if not sys:LineTraceSingle(w,{X=pos.X,Y=pos.Y,Z=pos.Z+15},{X=pos.X,Y=pos.Y,Z=pos.Z-145},0,false,{},0,hit,true,clear,clear,0) then return end
+        if not hit.ImpactNormal or hit.ImpactNormal.Z<.55 then return end
+        local p=hit.ImpactPoint
+        local mat=assert(chipMaterial(s),"rock material unavailable")
+        local zero={Pitch=0,Yaw=0,Roll=0}
+        local actor=w:SpawnActor(StaticFindObject("/Script/Engine.StaticMeshActor"),p,zero)
+        assert(valid(actor),"debris actor unavailable")
+        local ok,err=pcall(function()
+            actor:SetLifeSpan(10)
+            local group={born=t,parts={}}
+            local none=FName("None")
+            local shared
+            for j=1,14 do
+                local a=j*2.39996+t*3
+                local x,y=math.cos(a),math.sin(a)
+                local r=4*(.85+1.05*((j*17)%11)/10)
+                local location={X=p.X+x*12,Y=p.Y+y*12,Z=p.Z+10+r}
+                local tr=mathlib:MakeTransform(location,zero,{X=1,Y=1,Z=1})
+                local body=actor:AddComponentByClass(sphere,true,tr,false)
+                assert(valid(body),"physics sphere unavailable")
+                body:SetMobility(2)
+                body:SetSphereRadius(r,false)
+                body:SetCollisionObjectType(5)
+                body:SetCollisionResponseToAllChannels(0)
+                body:SetCollisionResponseToChannel(0,2)
+                body:SetCollisionEnabled(2)
+                local mesh=actor:AddComponentByClass(proc,true,tr,false)
+                assert(valid(mesh),"rock mesh unavailable")
+                mesh:SetMobility(2)
+                mesh:SetCollisionEnabled(0)
+                mesh:SetCastShadow(false)
+                assert(mesh:K2_AttachToComponent(body,none,2,2,1,false)~=false,"rock attach")
+                chipShape(mesh,r,j)
+                mesh:SetMaterial(0,mat)
+                local mid=ref(function()return mesh:CreateDynamicMaterialInstance(0,mat,none)end)
+                local tinted=false
+                if mid then
+                    local ok,texture=pcall(textureRock,s,w,mid,shared)
+                    if ok and texture then shared=texture tinted=true end
+                    local mapped=tinted
+                    for _,key in ipairs({"BaseColor","Base Color","Tint","Color","TintColor","Albedo Tint","Color Tint","DiffuseColor","BaseColorTint"}) do
+                        local param=FName(key)
+                        local color=get(function()return mid:K2_GetVectorParameterValue(param)end)
+                        if color and type(color.R)=="number" then
+                            local colors={{.33,.30,.27},{.45,.35,.25},{.61,.48,.35}}
+                            local c=colors[1+(j%3)]
+                            local gain=1.12+.08*(j%3)
+                            mid:SetVectorParameterValue(param,mapped and {R=gain,G=gain,B=gain,A=1} or {R=c[1],G=c[2],B=c[3],A=1})
+                            tinted=true
+                        end
+                    end
+                    mesh:SetMaterial(0,mid)
+                end
+                group.parts[j]=assert(name(mesh):match("^%S+ (/.+)$"),"rock path")
+                body:SetLinearDamping(.42)
+                body:SetAngularDamping(1.8)
+                body:SetSimulatePhysics(true)
+                body:SetEnableGravity(true)
+                local spread=1.5*(68+(j*47)%119)
+                body:SetPhysicsLinearVelocity({X=x*spread,Y=y*spread,Z=1.5*(190+(j*67)%235)},false,none)
+                body:SetPhysicsAngularVelocityInDegrees({X=y*720,Y=-x*720,Z=350},false,none)
+            end
+            groups[#groups+1]=group
+            if not s.chipLogged then s.chipLogged=true log("Rock fountain active "..s.chipMat) end
+        end)
+        if not ok then pcall(function()actor:K2_DestroyActor()end) error(err) end
+    end
+    function fx.fadeChips(s,w,t)
+        local groups=s.chipGroups
+        if not groups or #groups==0 or t<(s.chipTick or 0) then return end
+        s.chipTick=t+.12
+        for j=#groups,1,-1 do
+            local g=groups[j]
+            local age=t-g.born
+            if age>=10 or age<0 then table.remove(groups,j)
+            elseif age>=8 then
+                local k=math.max(.001,(10-age)/2)
+                for _,path in ipairs(g.parts) do
+                    local mesh=ref(function()return StaticFindObject(path)end)
+                    if mesh and same(mesh,w) then
+                        mesh:SetRelativeScale3D({X=k,Y=k,Z=k})
+                        pcall(function()mesh:SetScalarParameterValueOnMaterials(FName("Opacity"),k)end)
+                    end
+                end
+            end
+        end
+    end
+    local function mark(state,w,pos,t)
+        local prev=state.lastMarks or {}
+        state.lastMarks=prev
+        for i=#prev,1,-1 do
+            local h=prev[i]
+            if t-h.t>.35 or t<h.t then table.remove(prev,i)
+            elseif dist2(h.pos,pos)<45^2 and math.abs(h.pos.Z-pos.Z)<45 then return end
+        end
+        pcall(smoke.blast,state,w,t,pos)
+        local ok,why=pcall(launchChips,state,w,pos,t)
+        if not ok and not state.chipsFailed then state.chipsFailed=true log("Rock fountain unavailable "..tostring(why):sub(-150)) end
+        local path=state.scorchPath or state.impactPath
+        if not path then
+            if not state.noScorch then log("Blast decal waiting for impact material") state.noScorch=true end
+            return
+        end
+        local mat=ref(function()return StaticFindObject(path)end)
+        if not mat then return end
+        local api=StaticFindObject("/Script/Engine.Default__GameplayStatics")
+        -- World-owned projection, zero lifespan. No saved actor references.
+        local decal=api:SpawnDecalAtLocation(w,mat,{X=85,Y=70,Z=70},
+            {X=pos.X,Y=pos.Y,Z=pos.Z-55},{Pitch=-90,Yaw=0,Roll=math.floor(t*137)%360},0)
+        if valid(decal) then
+            local ok,err=pcall(craterSkin,state,w,decal,mat)
+            if not ok then log("Crater fallback "..tostring(err):sub(-140)) end
+            prev[#prev+1]={pos=pos,t=t}
+            if not state.markSpawned then log("Blast decal placed "..path) state.markSpawned=true end
+        elseif not state.markFailed then log("Blast decal spawn returned no component") state.markFailed=true end
+    end
+    local function mines(state,w,t,pulse)
+        if not state or not w or state.travel or state.switching or state.post then return end
+        local gs=get(function()return w.GameState end)
+        if not gs or get(function()return gs:IsMatchBetweenRounds()end)==true
+            or get(function()return gs:IsInPostMatchLinger()end)==true then
+            state.mineWatch=nil
+            return
+        end
+        local watch=state.mineWatch
+        if not watch or t<watch.time or t-watch.time>.65 then
+            watch={time=t,items={},seen={}}
+            state.mineWatch=watch
+        end
+        if t-watch.time<.09 and watch.ready then return end
+        watch.time,watch.ready=t,true
+        local current={}
+        local function visit(actor)
+            if not valid(actor) or not same(actor,w) then return end
+            local id=name(actor)
+            local class=short(id):lower():gsub("[^%w]","")
+            local mine=class:find("mine",1,true) or class:find("arcl6",1,true)
+                or class:find("proximitybomb",1,true) or class:find("proximitytrap",1,true)
+            if not watch.seen[class] then
+                log("Deployable "..short(id).." mine="..tostring(mine~=nil))
+                watch.seen[class]=true
+            end
+            if not mine then return end
+            local pos=at(actor)
+            if not pos then return end
+            local prev=watch.items[id]
+            current[id]={pos=pos,since=prev and prev.since or t}
+        end
+        local ok=pcall(function()
+            gs.AllPlayerDeployables:ForEach(function(_,item)visit(item:get())end)
+        end)
+        if not ok then
+            if t<(watch.retry or 0) then return end
+            watch.retry=t+.3
+            current={}
+            local success,actors=pcall(function()return FindAllOf("PlayerDeployable")end)
+            if not success then return end
+            actors=actors or {}
+            if type(actors)~="table" then return end
+            for _,actor in ipairs(actors) do visit(actor) end
+        end
+        -- Infer a spent mine only after two consecutive missing samples.
+        for id,item in pairs(watch.items) do
+            if not current[id] then
+                if not item.missing then
+                    item.missing=t
+                    current[id]=item
+                elseif item.missing-item.since>=.16 then
+                    log("Mine removed "..short(id))
+                    pulse(item.pos,"mine removal")
+                end
+            end
+        end
+        watch.items=current
+    end
+    -- Watch only during a local Salters throw or launcher burst. Do not hook
+    -- detonation callbacks or hold live actor references between samples.
+    local function salters(state,w,p,t,pulse)
+        if not p or state.travel or state.switching or state.post then return end
+        local id=name(p)
+        if not id:lower():find("salters",1,true) then state.sal=nil return end
+        local a=state.sal
+        if not a or a.id~=id or t<a.t or t-a.t>.6 then
+            a={id=id,items={},next=0}
+            state.sal=a
+        end
+        a.t=t
+        local count=get(function()return p:GetCurrentGrenadeCount()end)
+        local gun=get(function()return p:GetWeaponInAttachSlot(1)end)
+        local clip=name(gun):lower():find("grenadelaunch") and get(function()return gun:GetAmmoInClip()end)
+        if (type(count)=="number" and type(a.count)=="number" and count<a.count)
+            or (type(clip)=="number" and type(a.clip)=="number" and clip<a.clip and a.clip-clip==1) then
+            a.untilTime=t+4
+        end
+        a.count,a.clip=count,clip
+        if not a.untilTime or t>a.untilTime then a.items={} return end
+        if t<a.next then return end
+        a.next=t+.19
+        local current={}
+        for _,cls in ipairs({"Grenade","HandGrenadeBase"}) do
+            for _,g in ipairs(list(cls)) do
+                if same(g,w) and not valid(get(function()return g:GetAttachParentActor()end)) then
+                    local key=name(g)
+                    local label=short(key):lower()
+                    if label:find("gren") and (label:find("salter") or label:find("prof5") or label:find("launcher")
+                        or name(get(function()return g:GetInstigator()end))==id) then
+                        local pos=at(g)
+                        local prev=a.items[key]
+                        if pos then
+                            local v=get(function()return g:GetVelocity()end)
+                            local moving=v and v.X*v.X+v.Y*v.Y+v.Z*v.Z>120^2
+                            current[key]={pos=pos,moving=moving or (prev and (prev.moving or dist2(pos,prev.pos)>30^2))}
+                        end
+                    end
+                end
+            end
+        end
+        for key,item in pairs(a.items) do
+            if item.moving and not current[key] then
+                if item.missing then pulse(item.pos,"Salters grenade fallback")
+                else item.missing=true current[key]=item end
+            end
+        end
+        a.items=current
+    end
+    function fx.blast(rec,p,t,state,w)
+        if not fx.blasts and not fx.enabled then return end
+        if fx.blasts and state then pcall(fx.fadeChips,state,w,t) end
+        local origin=p and at(p)
+        local function pulse(pos,source)
+            if state and w then
+                local last=state.recentBlasts or {}
+                state.recentBlasts=last
+                for i=#last,1,-1 do
+                    local b=last[i]
+                    if t<b.time or t-b.time>.72 then table.remove(last,i)
+                    elseif (source=="mine removal" or b.source=="mine removal" or source=="Salters grenade fallback" or b.source=="Salters grenade fallback") and source~=b.source
+                        and dist2(b.pos,pos)<85^2 and math.abs(b.pos.Z-pos.Z)<100 then return end
+                end
+                last[#last+1]={time=t,pos=pos,source=source}
+                local ok,err=true,nil
+                if fx.blasts then ok,err=pcall(mark,state,w,pos,t) end
+                if not ok and not state.markFailed then log("Blast decal error "..tostring(err):sub(-160)) state.markFailed=true end
+            end
+            if not fx.enabled or not origin then return end
+            local d=math.sqrt(dist2(pos,origin)+(pos.Z-origin.Z)^2)
+            if d>=1600 then return end
+            local prev=rec.blast
+            if prev and t-prev.t<.23 and dist2(pos,prev.pos)<100^2 and math.abs(pos.Z-prev.pos.Z)<100 then return end
+            rec.blast={t=t,pos=pos}
+            local level=fx.impactScale*(1-d/1600)
+            if t<(rec.nextKick or 0) then
+                rec.pendingBlast=math.max(rec.pendingBlast or 0,level)
+                rec.blastExpiry=t+.22
+            else fx.queue(rec,level) end
+            log(("Camera Shake blast %s distance=%.0fcm"):format(source,d))
+        end
+        if rec.pendingBlast and t>=(rec.nextKick or 0) then
+            if t<=rec.blastExpiry then fx.queue(rec,rec.pendingBlast) end
+            rec.pendingBlast=nil
+        end
+        if state and w then pcall(mines,state,w,t,pulse) end
+        if state and w then pcall(salters,state,w,p,t,pulse) end
+        if (fx.sliding and not (state and state.sal)) or t<(rec.scan or 0) then return end
+        rec.scan=t+.25
+        local live={}
+        for _,ac in ipairs(list("AudioComponent")) do
+            if get(function()return ac.bAllowSpatialization==true and ac:IsPlaying()end) then
+                local sound=name(get(function()return ac.Sound end)):lower()
+                local base=sound:match("%.([^%.]+)$") or sound
+                if (((base:find("salter") or base:find("prof5") or base:find("gren_")) and
+                    (base:find("blast") or base:find("boom") or base:find("burst") or base:find("rupture")))
+                    or base:find("explo") or base:find("detonat") or base:find("grenade.*blast")
+                    or ((base:find("mine") or base:find("arcl6") or base:find("prox"))
+                        and (base:find("blast") or base:find("boom") or base:find("burst") or base:find("rupture")))
+                    or base:find("grenade.*boom") or base:find("_gl_impact"))
+                    and not base:find("loop") and not base:find("roll") and (not w or same(ac,w)) then
+                    local key=name(ac)..sound
+                    local pos=get(function()
+                        local v=ac:K2_GetComponentLocation()
+                        return {X=v.X,Y=v.Y,Z=v.Z}
+                    end)
+                    local old=rec.live and rec.live[key]
+                    live[key]=pos
+                    if pos and (not old or dist2(old,pos)>80^2 or math.abs(old.Z-pos.Z)>80) then
+                        pulse(pos,base)
+                    end
+                end
+            end
+        end
+        rec.live=live
+    end
+    local function start(manager,scale)
+        -- Legacy UE4 oscillators are initialized from the class at StartShake.
+        -- Scope the template edits to one synchronous game-thread call.
+        local cls,template
+        for _,entry in ipairs({{"/Script/GameplayCameras.","MatineeCameraShake"},{"/Script/Engine.","CameraShake"}}) do
+            cls=ref(function()return StaticFindObject(entry[1]..entry[2])end)
+            template=cls and ref(function()return StaticFindObject(entry[1].."Default__"..entry[2])end)
+            if template and type(get(function()return template.OscillationDuration end))=="number" then break end
+            template=nil
+        end
+        assert(template,"No legacy shake template")
+        local undo={}
+        local function field(o,k,v)
+            local old=o[k]
+            assert(type(old)=="number",k)
+            undo[#undo+1]=function()o[k]=old end
+            o[k]=v
+        end
+        local function configure(o,set)
+            set(o,"OscillationDuration",.145)
+            set(o,"OscillationBlendInTime",.008)
+            set(o,"OscillationBlendOutTime",.115)
+            for _,axis in ipairs({"X","Z"}) do
+                local osc=o.LocOscillation[axis]
+                set(osc,"Amplitude",axis=="X" and -10.8 or 5.7)
+                set(osc,"Frequency",axis=="X" and 49 or 65)
+                set(osc,"InitialOffset",1)
+            end
+        end
+        local ok,result=pcall(function()
+            configure(template,field)
+            return manager:StartCameraShake(cls,scale,0,{Pitch=0,Yaw=0,Roll=0})
+        end)
+        for i=#undo,1,-1 do undo[i]() end
+        assert(ok and valid(result) and name(result)~=name(template),tostring(result))
+        -- Pooled instances can retain their previous settings.
+        configure(result,function(o,k,v)o[k]=v end)
+        if type(get(function()return result.OscillatorTimeRemaining end))=="number" then
+            result.OscillatorTimeRemaining=.145
+        end
+        return ("position X=%.2f Z=%.2f scale=%.2f remaining=%s"):format(
+            result.LocOscillation.X.Amplitude,result.LocOscillation.Z.Amplitude,scale,
+            tostring(get(function()return result.OscillatorTimeRemaining end) or "unknown"))
+    end
+    function fx.flush(rec,pc,t)
+        local level=rec.kick
+        rec.kick=nil
+        if not fx.enabled or not level or t<(rec.nextKick or 0) then return end
+        rec.nextKick=t+.15
+        local ok,err=pcall(start,pc.PlayerCameraManager,math.min(fx.impactScale,level))
+        if not ok then rec.nextKick=t+5 end
+        if rec.shakeOK~=ok then
+            log("Camera Shake Effects "..(ok and ("live "..err) or tostring(err):sub(-140)))
+            rec.shakeOK=ok
+        end
+    end
+    return fx
+end)()
 local impact=(function()
     local api={power=1.0,flipFront=false,flipBack=false}
     local test=false
@@ -2090,7 +3317,7 @@ local impact=(function()
     local function play(rec,t,lib,angle,power,ms)
         lib=lib or get(function()return StaticFindObject("/Script/HapticsManager.Default__BhapticsRequestLibrary")end)
         if not valid(lib) then return end
-        for _,key in ipairs({"RevivalShotL","RevivalShotR"}) do
+        for _,key in ipairs({"RevivalShotL","RevivalShotR","RevivalHeal1","RevivalHeal2"}) do
             pcall(function()lib:TurnOffRegisteredFeedback(FString(key))end)
         end
         rec.blockUntil=t+ms/1000+.105
@@ -2104,6 +3331,34 @@ local impact=(function()
             end
         end
         return sent
+    end
+    -- Each cycle visits every motor once, four per panel per 50 ms pulse.
+    local function tingle(rec,t,lib)
+        if rec.noVest or rec.testIndex or t<(rec.blockUntil or 0) then return end
+        local phase=rec.healPhase or 0
+        if phase==0 then
+            rec.order={}
+            for side=1,2 do
+                local a={}
+                for i=1,20 do
+                    local j=math.random(i)
+                    if j~=i then a[i]=a[j] end
+                    a[j]=i
+                end
+                rec.order[side]=a
+            end
+        end
+        lib=lib or ref(function()return StaticFindObject("/Script/HapticsManager.Default__BhapticsRequestLibrary")end)
+        if not valid(lib) then return end
+        for side=1,2 do
+            local bytes={}
+            for i=1,20 do bytes[i]=0 end
+            for i=1,4 do bytes[rec.order[side][phase*4+i]]=math.random(18,34) end
+            lib:SubmitBytes(FString("RevivalHeal"..side),200+side,bytes,50)
+        end
+        rec.healPhase=(phase+1)%5
+        rec.healNext=t+.045
+        if not rec.healLogged then log("bHaptics healing tingle active") rec.healLogged=true end
     end
     function api.poll(rec,p,pc,t,lib)
         if test then
@@ -2124,14 +3379,39 @@ local impact=(function()
         local armor=get(function()return p:GetCurrentArmor()end)
         local prev=rec.health
         rec.health={time=stamp,hp=hp,armor=armor,at=t}
-        if not prev or t<=prev.at or t-prev.at>.65 then return end
-        local loss=(num(hp) and num(prev.hp) and math.max(0,prev.hp-hp) or 0)
-            +(num(armor) and num(prev.armor) and math.max(0,prev.armor-armor) or 0)
+        if not prev or t<=prev.at or t-prev.at>.65 then
+            rec.healUntil,rec.healPhase=nil,0
+            return
+        end
+        local delta=num(hp) and num(prev.hp) and hp-prev.hp or 0
+        local armorLoss=num(armor) and num(prev.armor) and math.max(0,prev.armor-armor) or 0
         local fresh=num(stamp) and stamp>0 and (not num(prev.time) or stamp>prev.time)
         local amount=get(function()return data.DamageAmount end)
-        if not fresh and loss<=.01 then return end
+        local hpLoss=math.max(0,-delta)
+        if hpLoss>0 and not fresh then
+            local cap=get(function()return p:GetMaxHealth()end)
+            if not num(cap) then cap=get(function()return p.MaxHealth end) end
+            -- Discard the bonus portion, including the final tick back to base.
+            if num(cap) and cap>0 then
+                hpLoss=math.max(0,math.min(prev.hp,cap)-hp)
+            elseif num(stamp) then hpLoss=0 end
+        end
+        local loss=hpLoss+armorLoss
         if fresh and num(amount) and amount>0 then loss=math.max(loss,amount) end
-        if loss<=.01 then return end
+        if loss<=.01 then
+            if rec.noVest or delta<0 then
+                rec.healUntil,rec.healPhase=nil,0
+                return
+            end
+            if delta>.01 then rec.healUntil=t+.28 end
+            if rec.healUntil and t<=rec.healUntil and t>=(rec.healNext or 0) then
+                if delta>.01 or (rec.healPhase or 0)>0 then tingle(rec,t,lib) end
+            end
+            return
+        end
+        rec.healUntil,rec.healPhase=nil,0
+        cameraFX.queue(rec,cameraFX.impactScale*math.min(.92,.22+loss*.009))
+        if rec.noVest then return end
         rec.testIndex=nil
         local angle,method=direction(p,pc,data,fresh or (not num(stamp) and data~=nil))
         local ms=math.floor(165+math.min(95,loss*2))
@@ -2274,6 +3554,11 @@ local function shotSample(rec,gun,side,t,lib)
     local shot=spent or (not reload and (clip~=0 or h.kind=="beam") and (burst or active))
     if shot or (firing and not h.lastSignal) then h.lastSignal=t end
     h.clip,h.count,h.time,h.firing=clip,count,t,firing
+    if shot and cameraFX.enabled and t>=(h.visualNext or 0) then
+        cameraFX.shot(rec,h.kind)
+        h.visualNext=t+p[2]
+    end
+    if rec.noVest or recoilScale<=0 then return end
     if t<(rec.blockUntil or 0) then h.decay=nil return end
     if shot and t>=(h.next or 0) then
         sendKick(lib,side,p[3],p[1],1)
@@ -2354,7 +3639,16 @@ local function recoilPoll(s)
     end
     local t=get(function() return gs:GetServerWorldTimeSeconds() end)
     if type(t)~="number" or t<s.time or t-s.time>.65 then s.shots=nil return end
-    if t<(s.vestCheck or 0) and not s.vestReady then return end
+    pcall(smoke.tick,s,w,t)
+    if smoke.fog and s.lobbyWorld and t>=(s.smokeSample or 0) then
+        local pos=at(get(function()return pc:K2_GetPawn()end))
+        if pos then pcall(smoke.combat,s,w,t,{{c=pc,pos=pos}}) end
+    end
+    if cameraFX.blasts and not cameraFX.enabled then
+        s.decalScan=s.decalScan or {}
+        pcall(cameraFX.blast,s.decalScan,ref(function()return pc:K2_GetPawn()end),t,s,w)
+    end
+    if t<(s.vestCheck or 0) and not s.vestReady and not cameraFX.enabled then return end
     local lib
     if t>=(s.vestCheck or 0) then
         lib=get(function() return StaticFindObject("/Script/HapticsManager.Default__BhapticsRequestLibrary") end)
@@ -2363,8 +3657,8 @@ local function recoilPoll(s)
         if connected~=s.vestReady then log("bHaptics "..(s.lobbyWorld and "lobby" or "match").." vest="..tostring(connected)) end
         s.vestReady=connected
     end
-    if not s.vestReady then s.shots=nil return end
-    if not s.lobbyWorld and not s.rearmed then
+    if not s.vestReady and not cameraFX.enabled then s.shots=nil return end
+    if s.vestReady and not s.lobbyWorld and not s.rearmed then
         lib=lib or get(function()return StaticFindObject("/Script/HapticsManager.Default__BhapticsRequestLibrary")end)
         local enabled=valid(lib) and pcall(function()lib:EnableHapticFeedback()end) or false
         log("bHaptics match enable="..tostring(enabled))
@@ -2380,16 +3674,22 @@ local function recoilPoll(s)
     if not s.shots or s.shots.body~=name(pawn) then
         s.shots={body=name(pawn),specialist=short(name(pawn)),hands={},lobby=s.lobbyWorld~=nil}
     end
+    s.shots.cameraActive=cameraFX.enabled
+    s.shots.noVest=not s.vestReady
     local ok,err=pcall(impact.poll,s.shots,pawn,pc,t,lib)
     if not ok and not s.impactError then log("bHaptics impact error "..tostring(err):sub(-120)) s.impactError=true end
-    if recoilScale>0 then heldShots(s.shots,pawn,t,lib) end
+    if recoilScale>0 or cameraFX.enabled then heldShots(s.shots,pawn,t,lib) end
+    if cameraFX.enabled then
+        pcall(cameraFX.blast,s.shots,pawn,t,s,w)
+        cameraFX.flush(s.shots,pc,t)
+    end
 end
 
 -- All teams use the same policy. Keep engine objects local to one poll.
 local useBotSecondaries=true
 local chiSupport=true
 local teamWeapons=(function()
-    local api={}
+    local api={harderBots=true}
     local signatures={}
     local function sig(o,method)
         local key=short(name(o)).."."..method
@@ -2402,7 +3702,11 @@ local teamWeapons=(function()
                 if n~="ReturnValue" then
                     local kind=get(function()return prop:GetClass():GetFName():ToString()end)
                         or get(function()return prop:GetFullName():match("^([%w_]+)")end) or "Unknown"
-                    params[#params+1]={n,kind:gsub("^F(%u%w*Property)$","%1")}
+                    local class
+                    if method=="ServerThrowAbsorbable" and kind:find("ObjectProperty") then
+                        class=get(function()return prop:GetPropertyClass():GetFName():ToString()end)
+                    end
+                    params[#params+1]={n,(kind:gsub("^F(%u%w*Property)$","%1")),class}
                 end
             end)
         end)
@@ -2412,7 +3716,7 @@ local teamWeapons=(function()
             return false
         end
         local labels={}
-        for _,v in ipairs(params) do labels[#labels+1]=v[1].."/"..v[2] end
+        for _,v in ipairs(params) do labels[#labels+1]=v[1].."/"..v[2]..(v[3] and "/"..v[3] or "") end
         log("AI weapon API "..key.."("..table.concat(labels,",")..")")
         signatures[key]=params
         return params
@@ -2475,7 +3779,7 @@ local teamWeapons=(function()
     local function enemy(r,live,limit)
         local best,distanceTo= nil,limit or 4500
         for _,v in ipairs(live) do
-            if v.team==1-r.team then
+            if tri.foe(r.team,v.team) then
                 local d=distance(r.pos,v.pos)
                 if d<distanceTo then
                     local other=botBody(v.c,v.h.body)
@@ -2586,6 +3890,66 @@ local teamWeapons=(function()
         local start,finish=sig(skill,"ActivateSkill"),sig(skill,"DeactivateSkill")
         if start and #start==0 and finish and #finish==0 then return skill end
     end
+    -- Target the active wrist in mesh space, independent of controller reach limits.
+    local function extendArm(p,j,f)
+        local mesh=p.Mesh
+        local anim=ref(function()return mesh:GetAnimInstance()end)
+        if not anim or not name(anim):find("VOD",1,true) then return end
+        if j.rig and j.rig~=name(anim) then j.savedArm=nil end
+        j.rig=name(anim)
+        if f<=0 then
+            for k,v in pairs(j.savedArm or {}) do
+                pcall(function()
+                    if type(v)=="table" then
+                        local t=anim[k].Translation
+                        t.X,t.Y,t.Z=v.X,v.Y,v.Z
+                    else anim[k]=v end
+                end)
+            end
+            j.savedArm=nil
+            return
+        end
+        if not j.point then return end
+        local side=j.strokeArm=="MeleeLHSkill" and "Left" or "Right"
+        local saved=j.savedArm or {}
+        j.savedArm=saved
+        local function drive(k,value)
+            local old=get(function()return anim[k]end)
+            if type(old)~="number" then return end
+            saved[k]=saved[k] or old
+            pcall(function()anim[k]=value(saved[k])end)
+        end
+        local reach=math.min(600,distance(at(p),j.point))
+        drive("MaximumArmReach",function(v)return math.max(v,650)end)
+        drive("MaximumArmStretch",function(v)return math.max(v,v<=10 and 10 or 600)end)
+        drive(side.."HandMeleeLength",function(v)return v+(reach-v)*f end)
+        drive(side.."UpperArmStretch",function(v)
+            local extra=math.max(0,reach-75)
+            return v+f*(math.abs(v)<=2 and extra/75 or extra*.5)
+        end)
+        local function localPoint(origin,rotation)
+            local x,y,z=j.point.X-origin.X,j.point.Y-origin.Y,j.point.Z-origin.Z
+            local yaw=math.rad(rotation.Yaw)
+            local pitch=math.rad(rotation.Pitch or 0)
+            local roll=math.rad(rotation.Roll or 0)
+            x,y=x*math.cos(yaw)+y*math.sin(yaw),y*math.cos(yaw)-x*math.sin(yaw)
+            x,z=x*math.cos(pitch)+z*math.sin(pitch),z*math.cos(pitch)-x*math.sin(pitch)
+            return x,y*math.cos(roll)-z*math.sin(roll),z*math.cos(roll)+y*math.sin(roll)
+        end
+        for _,suffix in ipairs({"WristToMeshTransform","ControllerToMeshTransform","MeleeToMeshTransform","ControllerToActorTransform","MeleeToActorTransform"}) do
+            local key=side..suffix
+            pcall(function()
+                local t=anim[key].Translation
+                local x,y,z
+                if suffix:find("ToMesh",1,true) then
+                    x,y,z=localPoint(mesh:K2_GetComponentLocation(),mesh:K2_GetComponentRotation())
+                else x,y,z=localPoint(at(p),p:K2_GetActorRotation()) end
+                saved[key]=saved[key] or {X=t.X,Y=t.Y,Z=t.Z}
+                local a=saved[key]
+                t.X,t.Y,t.Z=a.X+(x-a.X)*f,a.Y+(y-a.Y)*f,a.Z+(z-a.Z)*f
+            end)
+        end
+    end
     local function punchRelease(p,j)
         if not j.arm then return end
         pose(p,j,false)
@@ -2599,7 +3963,7 @@ local teamWeapons=(function()
     end
     -- Use tracked-space coordinates. Keep hands below and to either side of
     -- the head, with only the active hand extending during a strike.
-    local function guard(p,arm,running,swing)
+    local function guard(p,arm,running,swing,job,point)
         local head=get(function()return p.TrackedHeadLocation end)
         if not head or not get(function()return head.X+head.Y+head.Z end) then return false end
         local yaw=math.rad(get(function()return p.TrackedHeadOrientation.Yaw end) or 0)
@@ -2608,6 +3972,10 @@ local teamWeapons=(function()
         if not a or not b then return false end
         local leftFirst=get(function()return (a.Y-b.Y)*x-(a.X-b.X)*y<=0 end)
         if leftFirst==nil then return false end
+        if job then
+            if job.leftController==nil then job.leftController=leftFirst end
+            leftFirst=job.leftController
+        end
         for i=1,2 do
             local left=(i==1)==leftFirst
             local hit=arm==(left and "MeleeLHSkill" or "MeleeRHSkill")
@@ -2615,20 +3983,57 @@ local teamWeapons=(function()
             local side=(left and -1 or 1)*(28-15*f)
             local reach=running and 18 or 27+62*f
             local v={X=head.X+x*reach-y*side,Y=head.Y+y*reach+x*side,Z=head.Z-(running and 52 or 35-22*f)}
+            if hit and point and f>0 then
+                local a=at(p)
+                local eye=get(function()return p:GetHeadLocation()end)
+                if not get(function()return dist2(eye,a)<150^2 and math.abs(eye.Z-a.Z)<170 end) then
+                    eye={X=a.X,Y=a.Y,Z=a.Z+55}
+                end
+                local heading=get(function()return p:K2_GetActorRotation().Yaw end)
+                local angle=heading and yaw-math.rad(heading) or 0
+                local dx,dy=point.X-eye.X,point.Y-eye.Y
+                local tx=head.X+dx*math.cos(angle)-dy*math.sin(angle)
+                local ty=head.Y+dx*math.sin(angle)+dy*math.cos(angle)
+                local tz=head.Z+point.Z-eye.Z
+                local sign=left and -28 or 28
+                local ox,oy=head.X+x*27-y*sign,head.Y+y*27+x*sign
+                v={X=ox+(tx-ox)*f,Y=oy+(ty-oy)*f,Z=head.Z-35+(tz-head.Z+35)*f}
+            end
             p["TrackedController"..i.."Location"]=v
             pcall(function()p["TargetTrackedController"..i.."Location"]=v end)
         end
         return true
     end
     local function sprint(p,m,want)
-        if want and not m.run and get(function()return p.bSprinting end)==false and
-            get(function()return p:CanSprint()end)==true then
+        local moving=get(function()return p.CharacterMovement end)
+        local limit=get(function()return moving.MaxWalkSpeed end)
+        local active=get(function()return p.bSprinting end)
+        if want and active==false and get(function()return p:CanSprint()end)==true then
             p.bSprinting=true
-            m.run=true
             pcall(function()p:OnRep_Sprinting()end)
-            log("AI sprint start "..m.id)
-        elseif not want and m.run then
-            if get(function()return p.bSprinting end)==true then
+            if not m.run then log("AI sprint start "..m.id) end
+            m.run=true
+        end
+        if want and get(function()return p.bSprinting end)==true then
+            -- Keep native pathfinding and collision. Lift only a walking-speed cap.
+            limit=get(function()return moving.MaxWalkSpeed end)
+            if type(limit)=="number" and limit>=250 and limit<650 and
+                get(function()return p.bIsCrouched end)~=true then
+                local boosted=math.min(650,limit*1.55)
+                if not m.speedCap or limit~=m.speedCap then
+                    if pcall(function()moving.MaxWalkSpeed=boosted end) then
+                        m.walkLimit,m.speedCap=limit,moving.MaxWalkSpeed
+                    end
+                end
+            end
+            return
+        end
+        if m.speedCap and limit==m.speedCap then
+            pcall(function()moving.MaxWalkSpeed=m.walkLimit end)
+        end
+        m.walkLimit,m.speedCap=nil,nil
+        if not want and m.run then
+            if active==true then
                 p.bSprinting=false
                 pcall(function()p:OnRep_Sprinting()end)
             end
@@ -2637,9 +4042,8 @@ local teamWeapons=(function()
         end
     end
     -- AI VOD only. Distances are in Unreal centimeters.
-    local vodReach=800
-    local vodBrake=vodReach+100
-    local vodSpace=240
+    local vodReach=600
+    local vodSpace=85
     local function inPunchLine(a,b,j)
         if not j.origin or not j.aim then return false end
         local dx,dy=j.aim.X-j.origin.X,j.aim.Y-j.origin.Y
@@ -2649,6 +4053,27 @@ local teamWeapons=(function()
         -- A target that sidesteps the original swing can still dodge it.
         return dx*x+dy*y>=0 and math.abs(dx*y-dy*x)<=120*len
     end
+    -- Target the torso, then retract from the world position reached at contact.
+    local function strikePose(p,target,j,t)
+        if not j.stroke or not j.strokeArm then return end
+        local age=math.max(0,t-j.stroke)
+        local u=math.max(0,math.min(1,age<.15 and age/.15 or (.36-age)/.11))
+        local f=u*u*(3-2*u)
+        local b=at(target)
+        if b and not j.impact then
+            local half=get(function()return target.CapsuleComponent:GetScaledCapsuleHalfHeight()end) or 95
+            j.point={X=b.X,Y=b.Y,Z=b.Z+math.min(40,half*.34)}
+            if age>=.15 then j.impact=true end
+        end
+        pcall(extendArm,p,j,f)
+        if f==1 and not j.armReport then
+            local fields={}
+            for key in pairs(j.savedArm or {}) do fields[#fields+1]=key end
+            log("AI VOD arm "..tostring(j.id).." rig="..tostring(j.rig).." fields="..table.concat(fields,","))
+            j.armReport=true
+        end
+        guard(p,j.strokeArm,false,f,j,j.point)
+    end
     local function bodyTick(s,k,m,ps,byName,t,flush)
         local c=ps and ref(function()return ps:GetOwner()end)
         local p=c and name(c)==m.controller and name(c.PlayerState)==k and botBody(c,m.body)
@@ -2657,17 +4082,23 @@ local teamWeapons=(function()
         local off=flush or t>m.untilTime or get(function()return ps:GetTeam()end)~=m.team
             or get(function()return ps.bDoingObjective end)==true or (s.held and s.held[k])
         local foe=m.seek and byName[m.seek]
-        local other=foe and get(function()return foe:GetTeam()end)==1-m.team and ref(function()return foe:GetOwner()end)
+        local other=foe and tri.foe(m.team,get(function()return foe:GetTeam()end)) and ref(function()return foe:GetOwner()end)
         local target=other and botBody(other,m.foe)
         local a,b=at(p),target and at(target)
-        local run=not off and not job and a and b and distance(a,b)>vodBrake and
+        local run=not off and (not job or job.vod) and a and b and (distance(a,b)>vodReach or not los(c,target)) and
             get(function()return p:IsPreviewingDeploySkillLocation()end)~=true
         if a and b and not job and distance(a,b)<=vodReach and los(c,target) then
             pcall(function()c:StopMovement()end)
         end
         sprint(p,m,run)
         if off then s.brawlers[k]=nil return end
-        local ok,res=pcall(guard,p,job and job.arm,m.run)
+        local ok,res
+        if job and job.stroke and target and b and a and distance(a,b)<=vodReach and not off then
+            ok,res=pcall(strikePose,p,target,job,t)
+        else
+            if job and job.savedArm then pcall(extendArm,p,job,0) end
+            ok,res=pcall(guard,p,nil,m.run,0)
+        end
         if not m.report then
             log("AI VOD guard "..m.id.." tracked="..tostring(res):sub(1,120))
             m.report=true
@@ -2690,10 +4121,46 @@ local teamWeapons=(function()
         local foot={X=a.X,Y=a.Y,Z=a.Z-h}
         local out={}
         local ahead={X=a.X+x*45,Y=a.Y+y*45,Z=foot.Z}
+        if m.step then
+            local origin={}
+            if not nav:K2_ProjectPointToNavigation(w,foot,origin,nil,nil,{X=35,Y=35,Z=85}) then return end
+            foot=origin.ProjectedLocation or origin
+            ahead.Z=foot.Z
+        end
         if not nav:K2_ProjectPointToNavigation(w,ahead,out,nil,nil,{X=20,Y=20,Z=48}) then return end
         local q=out.ProjectedLocation or out
         if math.abs(q.Z-foot.Z)>32 or dist2(q,ahead)>18^2 then return end
         if nav:NavigationRaycast(w,foot,q,{},nil,c)~=false then return end
+        if m.step then
+            local hit={}
+            p:K2_AddActorWorldOffset({X=x*m.step,Y=y*m.step,Z=math.max(0,q.Z-foot.Z)*m.step/45},true,hit,false)
+            return not hit.bBlockingHit
+        end
+        if m.botSlide then
+            local v=get(function()return p:GetVelocity()end)
+            local normal=v and math.max(0,v.X*x+v.Y*y) or 0
+            local left=math.max(0,speed-normal)*dt
+            if not m.origin then left=math.min(22,left) end
+            while left>0.01 do
+                local n=math.min(22,left)
+                local hit={}
+                p:K2_AddActorWorldOffset({X=n*x,Y=n*y,Z=math.max(0,q.Z-foot.Z)*n/45},true,hit,false)
+                if hit.bBlockingHit then return false end
+                left=left-n
+                if not m.origin then break end
+                if left>0.01 then
+                    local pos=at(p)
+                    if not pos or dist2(a,pos)<1 then break end
+                    a=pos
+                    ahead={X=a.X+x*45,Y=a.Y+y*45,Z=q.Z}
+                    local nextOut={}
+                    if not nav:K2_ProjectPointToNavigation(w,ahead,nextOut,nil,nil,{X=20,Y=20,Z=48}) then return false end
+                    foot,q=q,nextOut.ProjectedLocation or nextOut
+                    if math.abs(q.Z-foot.Z)>32 or dist2(q,ahead)>18^2 or nav:NavigationRaycast(w,foot,q,{},nil,c)~=false then return false end
+                end
+            end
+            return true
+        end
         pcall(function()p:AddMovementInput({X=x,Y=y,Z=0},1,false)end)
         -- Let game locomotion take over as soon as it works.
         local v=get(function()return p:GetVelocity()end)
@@ -2704,11 +4171,181 @@ local teamWeapons=(function()
     end
     -- Store identifiers only. Rebuild on the roster pass so deaths, possession
     -- and side changes invalidate old targets without retaining engine objects.
+    function api.jumpSpeed(m)
+        -- Add 75 cm to the v0.78 ballistic apex without altering gravity.
+        local g=get(function()return m:GetGravityZ()end)
+        if type(g)~="number" or not (g<0) then
+            local scale=get(function()return m.GravityScale end)
+            g=-980*(type(scale)=="number" and scale>0 and scale or 1)
+        end
+        return math.sqrt(360^2*1.5+2*math.abs(g)*75)
+    end
+    function api.grounded(p)
+        local m=p.CharacterMovement
+        local on=get(function()return m:IsMovingOnGround()end)
+        if on~=nil then return on==true end
+        return m and (m.MovementMode==1 or m.MovementMode==2)
+    end
+    function api.busy(s,k,ps)
+        local job=s.weaponJobs and s.weaponJobs[k]
+        return (s.dashes and s.dashes[k]) or ps.bDoingObjective==true or (job and (job.vod or job.heal)) or (s.held and s.held[k])
+    end
+    function api.evade(s,r,live,t)
+        if not api.harderBots then return end
+        if r.human or not r.live or r.h.stable<1 or not r.pos or not s.active or t-s.active<.25
+            or not name(r.c):find("BotAIController",1,true) then return end
+        local k=name(r.ps)
+        if api.busy(s,k,r.ps) or (s.evasion and s.evasion[k]) then return end
+        local p=botBody(r.c,r.h.body)
+        if not p or not api.grounded(p) or p.bManualCrouch==true or p.bIsCrouched==true then return end
+        local v=get(function()return p:GetVelocity()end)
+        local speed=v and math.sqrt(v.X*v.X+v.Y*v.Y) or 0
+        local h=r.h
+        if h.slideBody~=h.body then
+            h.slideBody,h.routeSlideAt=h.body,t+.15+draw(100)/100
+        end
+        local running=speed>=300
+        local due=t>=h.routeSlideAt
+        if not due and (running or t<(h.dodgeAt or 0)) then return end
+        local best=3000^2
+        local threat
+        local closing=false
+        for _,other in ipairs(live) do
+            if other.pos and tri.foe(r.team,other.team) then
+                local d=dist2(other.pos,r.pos)
+                if d<best then
+                    local target=botBody(other.c,other.h.body)
+                    if target and los(r.c,target) then
+                        best,threat=d,other.pos
+                        closing=running and (v.X*(other.pos.X-r.pos.X)+v.Y*(other.pos.Y-r.pos.Y))>.55*speed*math.sqrt(d)
+                    end
+                end
+            end
+        end
+        local route=due and running and (best>=1800^2 or (best>=700^2 and closing))
+        local vod=h.body:find("Profession8_PlayerCharacter",1,true) or h.body:find("VOD_PlayerCharacter",1,true)
+        if not route and (not due or t-s.active<3 or t<(h.dodgeAt or 0) or vod or not threat or best<250^2) then return end
+        local choice=route and 5 or draw(8)
+        if not route then h.dodgeAt=t+1.55+draw(65)/100 end
+        if choice==1 then
+            p:LaunchCharacter({X=0,Y=0,Z=api.jumpSpeed(p.CharacterMovement)},false,true)
+            log("AI jump "..r.id)
+            return
+        end
+        local slide=due and choice>=3 and (route or threat~=nil)
+        if slide then h.routeSlideAt=t+(route and 2.4+draw(90)/100 or 1.65+draw(60)/100) end
+        local j={body=r.h.body,controller=name(r.c),start=t,expires=t+(slide and 1.0 or .55+draw(6)/10)}
+        if slide then
+            j.botSlide,j.origin,j.id,j.route=true,at(p),r.id,route
+            if route then
+                j.x,j.y,j.speed=v.X/speed,v.Y/speed,math.max(580,math.min(650,speed))
+            else
+                local d=math.sqrt(best)
+                local dx,dy=(threat.X-r.pos.X)/d,(threat.Y-r.pos.Y)/d
+                local side=draw(2)==1 and -1 or 1
+                if side==h.slideSide and draw(4)>1 then side=-side end
+                h.slideSide=side
+                local forward=d<600 and -.45 or (draw(3)-1)*.22
+                local scale=math.sqrt(1+forward*forward)
+                j.x,j.y,j.speed=(-side*dy+forward*dx)/scale,(side*dx+forward*dy)/scale,410
+                j.combat=true
+            end
+            j.previous=j.origin
+            j.extra=0
+        end
+        s.evasion=s.evasion or {}
+        p:SetManualCrouching(true)
+        if slide then pcall(function()p:Crouch(false)end) end
+        s.evasion[k]=j
+        log("AI "..(slide and "slide " or "crouch ")..r.id)
+    end
+    -- Lightweight pass between roster samples. Do not update respawn history.
+    function api.travelCheck(s,w,t)
+        if not s.history or t<(s.nextTravelCheck or 0) then return end
+        s.nextTravelCheck=t+.22
+        local live={}
+        for _,ps in ipairs(list("PlayerState")) do
+            if same(ps,w) then
+                local c=ref(function()return ps:GetOwner()end)
+                local h=c and s.history[name(c)]
+                if h and h.body and name(c.PlayerState)==name(ps) then
+                    local p=botBody(c,h.body)
+                    local a=p and not dead(p) and at(p)
+                    local team=ps:GetTeam()
+                    if a and (team==0 or team==1) then
+                        live[#live+1]={h=h,c=c,ps=ps,id=h.id,pos=a,live=true,team=team,human=not name(c):find("BotAIController",1,true)}
+                    end
+                end
+            end
+        end
+        -- Match roster refreshes are 1.9s apart. Reuse the live movement pass.
+        if #live>0 then
+            local ok,err=pcall(smoke.combat,s,w,t,live)
+            if not ok and not s.smokePollError then
+                s.smokePollError=true log("Firefight sampling error "..tostring(err):sub(-150))
+            end
+        end
+        for _,r in ipairs(live) do
+            if not r.human then
+                api.tryDash(s,r,live,t)
+                api.evade(s,r,live,t)
+            end
+        end
+    end
+    function api.evasionTick(s,w,t,players,flush)
+        for k,j in pairs(s.evasion or {}) do
+            local ps=players[k]
+            local c=ps and get(function()return ps:GetOwner()end)
+            local p=c and name(c)==j.controller and botBody(c,j.body)
+            if not p or flush or t>=j.expires or api.busy(s,k,ps) or not api.grounded(p) then
+                if p then
+                    pcall(function()p:SetManualCrouching(false)end)
+                    if j.botSlide then pcall(function()p:UnCrouch(false)end) end
+                    local a=at(p)
+                    if j.origin and a then log("AI slide end "..j.id.." cm="..math.floor(math.sqrt(dist2(a,j.origin))).." addedCm="..math.floor(j.extra or 0).." route="..tostring(j.route==true).." reason="..(j.stop or (t>=j.expires and "complete" or "interrupted"))) end
+                end
+                s.evasion[k]=nil
+            elseif j.x then
+                local age=t-j.start
+                local dt=math.max(0,math.min(.06,t-(j.last or j.start)))
+                j.last=t
+                local pos=at(p)
+                if pos and dt>0 then
+                    local prev=j.previous or j.origin
+                    local moved=(pos.X-prev.X)*j.x+(pos.Y-prev.Y)*j.y
+                    local v=get(function()return p:GetVelocity()end)
+                    local turn=v and v.X*v.X+v.Y*v.Y>200^2 and v.X*j.x+v.Y*j.y<.45*math.sqrt(v.X*v.X+v.Y*v.Y)
+                    if (not j.combat and (turn or moved< -10)) or moved>130 then
+                        j.stop="turn" j.expires=t
+                    else
+                        local sec=math.max(0,age-dt*.5)
+                        local burst=math.max(0,math.min(1,(.21-sec)/.105))
+                        local target=j.speed*(1+3*burst)*(1-.76*math.max(0,(sec-.16)/.84))
+                        local left=math.max(0,target*dt-math.max(0,moved))
+                        while left>.05 do
+                            j.step=math.min(22,left)
+                            local ok,clear=pcall(stride,w,c,p,pos,j.x*100,j.y*100,0,dt,j,t)
+                            local after=at(p)
+                            local gain=after and (after.X-pos.X)*j.x+(after.Y-pos.Y)*j.y or 0
+                            j.extra=(j.extra or 0)+math.max(0,gain)
+                            if not ok or not clear or gain<.05 then
+                                j.stop=ok and "blocked" or "sweep error" j.expires=t break
+                            end
+                            pos=after
+                            left=left-gain
+                        end
+                        j.previous=pos
+                    end
+                end
+            end
+        end
+    end
     function api.duels(s,live,t)
+        if not api.harderBots then s.duels=nil return end
         local nextGroup={}
         for _,r in ipairs(live) do
             local body=r.h.body
-            if not r.human and r.live and r.h.stable>=2 and (r.team==0 or r.team==1)
+            if not r.human and r.live and r.h.stable>=2 and (r.team==0 or r.team==1 or (s.ffa and tri.palette[r.team]))
                 and name(r.c):find("BotAIController",1,true) and body
                 and not body:find("Profession8_PlayerCharacter",1,true) and not body:find("VOD_PlayerCharacter",1,true) then
                 local foe=enemy(r,live,3200)
@@ -2717,7 +4354,7 @@ local teamWeapons=(function()
                     local m=s.duels and s.duels[k]
                     if not m or m.body~=body or m.team~=r.team or m.target~=foe.h.body then
                         m={body=body,controller=name(r.c),team=r.team,id=r.id,duel=true,
-                           target=foe.h.body,key=name(foe.ps),pause=t+draw(28)*.01}
+                           target=foe.h.body,key=name(foe.ps),pause=t+draw(15)*.01}
                     end
                     m.expires=t+2.35
                     nextGroup[k]=m
@@ -2731,7 +4368,7 @@ local teamWeapons=(function()
         if (job and (job.heal or job.vod)) or (s.strides and s.strides[k]) or
             (s.brawlers and s.brawlers[k]) or t<m.pause then return end
         local other=players[m.key]
-        if not other or other:GetTeam()~=1-m.team then return end
+        if not other or not tri.foe(m.team,other:GetTeam()) then return end
         local oc=ref(function()return other:GetOwner()end)
         local foe=oc and botBody(oc,m.target)
         local b=foe and at(foe)
@@ -2752,18 +4389,18 @@ local teamWeapons=(function()
         if ground==false then return end
         if t>=(m.turn or 0) then
             if m.remaining==0 then
-                m.pause=t+.26+draw(64)*.01
+                m.pause=t+.14+draw(32)*.01
                 m.remaining=nil
                 return
             end
             if not m.remaining then
-                m.remaining=1+draw(3)
+                m.remaining=3+draw(3)
                 m.side=draw(2)==1 and -1 or 1
             else
                 m.side=-m.side
             end
             m.remaining=m.remaining-1
-            m.turn=t+.16+draw(22)*.01
+            m.turn=t+.15+draw(15)*.01
             m.pace=145+draw(75)
         end
         local dx,dy=b.X-a.X,b.Y-a.Y
@@ -2788,9 +4425,47 @@ local teamWeapons=(function()
             return
         end
         local job=s.weaponJobs and s.weaponJobs[k]
+        if m.seek and (not job or job.vod) then
+            local foe=players[m.seek]
+            local owner=foe and tri.foe(m.team,foe:GetTeam()) and ref(function()return foe:GetOwner()end)
+            local enemy=owner and botBody(owner,m.foe)
+            local b=enemy and at(enemy)
+            local d=b and math.sqrt(dist2(a,b))
+            if d and d>=90 and d<=150 and (m.foe:find("Profession8_PlayerCharacter",1,true) or m.foe:find("VOD_PlayerCharacter",1,true)) and los(c,enemy)
+                and get(function()return p.CharacterMovement:IsFalling()end)~=true then
+                sprint(p,m,false)
+                m.sample=nil
+                -- Both fighters turn the same way relative to their own facing.
+                if not job or not job.pending then
+                    local dx,dy=b.X-a.X,b.Y-a.Y
+                    local side=m.orbit or 1
+                    local moved=stride(w,c,p,a,-side*dy+.08*dx,side*dx+.08*dy,165,dt,{botSlide=true},t)
+                    if not moved and t>=(m.turnAt or 0) then m.orbit,m.turnAt=-side,t+.6 end
+                end
+            elseif d and d>vodReach and get(function()return p.CharacterMovement:IsFalling()end)~=true
+                and get(function()return p.bIsCrouched end)~=true then
+                local v=get(function()return p:GetVelocity()end)
+                local dx,dy=b.X-a.X,b.Y-a.Y
+                if not los(c,enemy) then
+                    -- Follow native navigation around corners.
+                    dx,dy=v and v.X or 0,v and v.Y or 0
+                end
+                if not v or math.abs(v.Z)<55 then
+                    sprint(p,m,true)
+                    local pace=math.min(650,(d-95)/dt)
+                    stride(w,c,p,a,dx,dy,pace,dt,{botSlide=true},t)
+                    if not m.sample or t-m.sample>=.5 then
+                        if m.sample and t-m.sample<1 then
+                            log("AI VOD pursuit "..m.id.." measuredCmPerSec="..math.floor(math.sqrt(dist2(a,m.lastPos))/(t-m.sample)))
+                        end
+                        m.sample,m.lastPos=t,{X=a.X,Y=a.Y}
+                    end
+                end
+            else m.sample=nil end
+        end
         if not job or not job.vod then return end
         local other=players[job.targetKey]
-        if not other or other:GetTeam()~=1-m.team then return end
+        if not other or not tri.foe(m.team,other:GetTeam()) then return end
         local oc=ref(function()return other:GetOwner()end)
         local target=oc and botBody(oc,job.target)
         local b=target and at(target)
@@ -2799,19 +4474,126 @@ local teamWeapons=(function()
         if d<vodSpace then
             stride(w,c,p,a,a.X-b.X,a.Y-b.Y,175,dt,m,t)
         end
-        local progress=job.stroke and math.min(1,math.max(0,(t-job.stroke)/.36)) or 1
-        local swing=math.sin(progress*math.pi)^2
-        guard(p,job.strokeArm,false,swing)
+        strikePose(p,target,job,t)
+    end
+    local function releaseDash(j,p)
+        if not j.release or not p or name(p)~=j.body then return end
+        local method=j.release
+        local owner=p
+        if j.component then
+            owner=ref(function()return p.QuickSkill end)
+            if not owner or name(owner)~=j.component then return end
+        end
+        local ok=pcall(function()owner[method](owner)end)
+        if ok then j.release=nil else log("AI dash release failed "..j.id) end
+    end
+    local function dashPawn(j,ps)
+        local c=ps and ref(function()return ps:GetOwner()end)
+        if c and name(c)==j.controller and name(c.PlayerState)==name(ps) then return botBody(c,j.body),c end
+    end
+    function api.cancelDash(j,ps)
+        j.cancelled=true
+        local p=dashPawn(j,ps)
+        if p then
+            releaseDash(j,p)
+            if j.run or j.speedCap then sprint(p,j,false) end
+        end
+    end
+    function api.holdArc(j,p)
+        if not j.arc or not j.input or j.cancelled then return end
+        if not p.AddMovementInput then return end
+        p:AddMovementInput({X=j.dx,Y=j.dy,Z=0},1,true)
+        j.samples=(j.samples or 0)+1
+    end
+    function api.dashStep(j,w,t,ps)
+        if j.cancelled then return false end
+        local p,c=dashPawn(j,ps)
+        local age=t-j.start
+        if not p or ps:GetTeam()~=j.team or ps.bDoingObjective or
+            (get(function()return p:GetHealth()end) or 1)<=0 then return false end
+        local a=at(p)
+        local moved=(a.X-j.x)*j.dx+(a.Y-j.y)*j.dy
+        j.travel=moved
+        if j.arc then api.holdArc(j,p) end
+        if j.lead then
+            if not api.grounded(p) or age>.65 or moved>=j.length then return false end
+            if age<.18 then return true end
+            local state=get(function()return p.QuickSkill:CanActivate()end)
+            if state==8 and age<.36 then return true end
+            if state~=8 and readySkill(p,true) and get(function()return p:CanUseSkills()end)~=false then
+                if p:QuickSkillPressed()==false then return false end
+                j.input,j.release="QuickSkillPressed","QuickSkillReleased"
+            elseif state==8 and get(function()return p:CanUseSkills()end)~=false then
+                j.input=nil
+                sprint(p,j,false)
+            else return false end
+            log("AI dash after sprint "..j.id.." state="..tostring(state).." via="..(j.input or "assisted"))
+            j.lead=nil
+            j.start,j.last,age=t,t,0
+        end
+        if j.input then
+            if j.release and age>=j.hold then releaseDash(j,p)
+
+            end
+            local active=get(function()return p:IsQuickSkillActive(false)end)==true
+            local moving=get(function()return p:IsDashing()end)==true or get(function()return p.bIsSliding end)==true
+            active=active or get(function()return p.QuickSkill:IsSkillActive(false)end)==true
+            j.active=j.active or active
+            j.moving=j.moving or moving
+            if j.arc and (j.active or j.moving) and not active and not moving and not j.release then return false end
+            if j.active or j.moving or age<j.hold+(j.arc and .15 or .30) or moved>350 or j.release then
+                return age<1.5 and (age<j.hold+.35 or active or moving)
+            end
+            -- Native button cycle completed with no observed skill or burst.
+            j.failedInput,j.input=j.input,nil
+            if j.run or j.speedCap then sprint(p,j,false) end
+            j.start,j.last,age=t,t,0
+            log("AI dash no native response "..j.id.." trying assisted travel")
+
+        end
+        if not api.grounded(p) or age>.75 then return false end
+        if moved>=j.length-1 or moved< -100 then return false end
+        local dt=math.min(.065,t-j.last)
+        j.last=t
+        if not j.assist and moved>(t-j.start)*1250+35 then
+            j.native=true
+            return true
+        end
+        if j.native then return false end
+        if t-j.start<.055 then return true end
+        j.assist=true
+        local left=math.min(j.length-moved,dt*j.speed)
+        for stepIndex=1,7 do
+            if left<=0.01 then break end
+            j.step=math.min(40,left)
+            if not stride(w,c,p,a,j.dx*100,j.dy*100,0,dt,j,t) then return false end
+            local b=at(p)
+            local gain=(b.X-a.X)*j.dx+(b.Y-a.Y)*j.dy
+            if gain<.01 then return false end
+            j.travel=j.travel+gain
+            left=left-gain
+            a=b
+            if j.travel>=j.length-1 then return false end
+        end
+        return true
     end
     function api.motion(s,w,t,players)
         local dt=math.min(.065,t-(s.motionTime or t-.05))
         s.motionTime=t
         if dt<=0 then return end
+        for k,j in pairs(s.dashes or {}) do
+            local ok,more=pcall(api.dashStep,j,w,t,not (s.held and s.held[k]) and players[k])
+            if not ok or not more or (s.held and s.held[k]) then
+                if j.release or j.run or j.speedCap then pcall(api.cancelDash,j,players[k]) end
+                s.dashes[k]=nil
+                log("AI dash "..j.id.." cm="..math.floor(j.travel or 0).." input="..tostring(j.input or j.failedInput or "fallback").." activeObserved="..tostring(j.active==true).." movementStateObserved="..tostring(j.moving==true).." directionSamples="..tostring(j.samples or 0).." assisted="..tostring(j.assist==true)..(ok and "" or " error="..tostring(more)))
+            end
+        end
         for _,group in ipairs({s.strides or {},s.brawlers or {},s.duels or {}}) do
             for k,m in pairs(group) do
                 if t>(m.expires or m.untilTime) then
                     if m.goal or m.duel then group[k]=nil end
-                elseif m.goal or m.duel or (s.weaponJobs and s.weaponJobs[k]) then
+                elseif not (s.dashes and s.dashes[k]) and not (s.evasion and s.evasion[k]) and (m.goal or m.duel or m.seek or (s.weaponJobs and s.weaponJobs[k])) then
                     local ok,err=pcall(steer,s,k,m,w,t,players[k],players,dt)
                     if not ok and not m.warned then
                         log("AI movement error "..m.id.." "..tostring(err):sub(1,140))
@@ -2821,9 +4603,15 @@ local teamWeapons=(function()
             end
         end
     end
-    function api.frame(s)
+    function api.arcPending(s)
+        if s and s.motionEnabled and s.dashes then
+            for _,j in pairs(s.dashes) do if j.arc and j.input then return true end end
+        end
+        return false
+    end
+    function api.frame(s,inputOnly)
         if not s or s.switching or s.travel or s.request or not s.motionEnabled then return end
-        if not next(s.strides or {}) and not next(s.brawlers or {}) and not next(s.duels or {}) then return end
+        if not next(s.dashes or {}) and not next(s.flights or {}) and not next(s.evasion or {}) and not next(s.strides or {}) and not next(s.brawlers or {}) and not next(s.duels or {}) then return end
         local pc=controller(false)
         local w=valid(pc) and pc:GetWorld()
         if not valid(w) or name(w)~=s.motionWorld then return end
@@ -2841,8 +4629,20 @@ local teamWeapons=(function()
         if not ok or not next(players) then
             for _,ps in ipairs(list("PlayerState")) do if same(ps,w) then players[name(ps)]=ps end end
         end
+        if inputOnly then
+            for k,j in pairs(s.dashes or {}) do
+                local ps=players[k]
+                if j.arc and j.input and ps and t-j.start<1.5 and not ps.bDoingObjective and ps:GetTeam()==j.team then
+                    local p=dashPawn(j,ps)
+                    if p and (get(function()return p:GetHealth()end) or 1)>0 then api.holdArc(j,p) end
+                end
+            end
+            return
+        end
+        api.evasionTick(s,w,t,players,false)
         api.react(s,players,t)
         api.motion(s,w,t,players)
+        if next(s.flights or {}) then api.flights(s,w,t,players,false) end
     end
     local function repath(r,w,goal,t,s)
         local filter=ref(function()return StaticFindObject("/Script/NavigationSystem.NavigationQueryFilter")end)
@@ -2912,6 +4712,7 @@ local teamWeapons=(function()
                 if a and b and distance(a,b)<=vodReach and inPunchLine(a,b,j) and t<=j.releaseAt+.18 and
                     name(get(function()return c:GetFocusActor()end))==j.target and
                     get(function()return skill:IsSkillActive(false)end)==true then
+                    pcall(strikePose,p,target,j,j.stroke+.15)
                     punchRelease(p,j)
                     log("AI fist contact "..j.id.." cm="..math.floor(distance(a,b)).." "..contact(c,p,target,j,52))
                     return
@@ -2925,8 +4726,14 @@ local teamWeapons=(function()
             j.aimed=true
         end
         if j.arm or t<j.nextHit then return end
-        if get(function()return p:CanUseSkills()end)==false
-            or get(function()return p:IsPreviewingDeploySkillLocation()end)==true then return done("melee restricted") end
+        if get(function()return p:IsPreviewingDeploySkillLocation()end)==true then return done("melee restricted") end
+        if get(function()return p:CanUseSkills()end)==false then
+            j.blocked=j.blocked or t
+            if t-j.blocked>.55 then return done("melee restricted") end
+            j.nextHit=t+.08
+            return
+        end
+        j.blocked=nil
         local why={}
         for _,left in ipairs({j.left,not j.left}) do
             local key=left and "MeleeLHSkill" or "MeleeRHSkill"
@@ -2947,8 +4754,9 @@ local teamWeapons=(function()
                         local active=get(function()return skill:IsSkillActive(false)end)
                         local actor=hasFist(p,skill,left)
                         if active==true then
+                            pcall(extendArm,p,j,0)
                             j.pending=t+.15
-                            j.stroke,j.strokeArm=t,key
+                            j.stroke,j.strokeArm,j.impact,j.point=t,key,nil,nil
                             j.origin,j.aim=at(p),at(target)
                             local ok,detail=pcall(driveFist,actor,p,target)
                             log("AI VOD swing "..j.id.." "..tostring(detail):sub(1,130))
@@ -3081,18 +4889,296 @@ local teamWeapons=(function()
             log("AI bow release "..j.id.." charge="..tostring(charge).." lead="..math.floor(distance(point,b)))
         end
     end
+    -- Use the live game energy bank. Never award or directly deduct energy.
+    local function query(o,k)
+        if not o or not get(function()return o[k]end) then return end
+        local a=sig(o,k)
+        if a and #a==0 then return get(function()return o[k](o)end) end
+    end
+    local function allowed(skill)
+        local state=query(skill,"CanActivate")
+        return state==0 or state==true or tostring(state):match("ActivateOk$")~=nil
+    end
+    local function funded(p,ps,g)
+        local skill=ref(function()return p.OverchargeSkill end)
+        local enough=query(g,"HasEnoughEnergyToFire")
+        local energy=query(ps,"GetSkillEnergy") or query(p,"GetSkillEnergy") or get(function()return ps.SkillEnergy end)
+            or query(skill,"GetCurrentSkillEnergyCharge")
+        local cost=query(g,"GetEnergyToFire")
+        local ready=not skill or allowed(skill)
+        local summary=tostring(energy).."/"..tostring(cost).." eligible="..tostring(enough).." skillReady="..tostring(ready)
+        local key="energy:"..name(ps)..":"..name(g)
+        if signatures[key]~=summary then
+            signatures[key]=summary
+            log("AI alt energy "..short(name(g)).." "..summary)
+        end
+        if enough==false or not ready then return false end
+        if type(energy)=="number" and (energy<=0 or (type(cost)=="number" and energy<cost)) then return false end
+        return enough==true or (type(energy)=="number" and (skill~=nil or (type(cost)=="number" and cost>0)))
+    end
+    local function input(g,k)
+        local a=sig(g,k)
+        return a and #a==1 and a[1][2]=="FloatProperty"
+    end
+    local function grip(p,g,j)
+        if slot(p,4) and name(slot(p,4))~=j.gun then return false end
+        if get(function()return g.bCanBeStabilized end)==false then return false end
+        if not j.saved then
+            j.saved={}
+            for _,k in ipairs({"LeftGrabAxisValue","LeftTriggerAxisValue","LeftHandWantsAttach"}) do
+                local v=get(function()return p[k]end)
+                if type(v)=="number" or type(v)=="boolean" then j.saved[k]=v end
+            end
+        end
+        if type(j.saved.LeftGrabAxisValue)=="number" then p.LeftGrabAxisValue=1.0 end
+        if type(j.saved.LeftHandWantsAttach)=="boolean" then p.LeftHandWantsAttach=true end
+        -- Convert the two world-space grip points to a tracked hand offset.
+        local primary=query(p,"GetPrimaryGrabLocation") or query(g,"GetPrimaryGrabLocation")
+        local secondary=query(p,"GetSecondaryGrabLocation") or query(g,"GetSecondaryGrabLocation")
+        if primary and secondary then
+            pcall(function()
+                local gap=distance(primary,secondary)
+                if gap<5 or gap>105 then return end
+                local yaw=math.rad((p.TrackedHeadOrientation.Yaw or 0)-p:K2_GetActorRotation().Yaw)
+                local x,y=secondary.X-primary.X,secondary.Y-primary.Y
+                local a,b=p.TrackedController1Location,p.TrackedController2Location
+                if not j.left then
+                    local h=math.rad(p.TrackedHeadOrientation.Yaw)
+                    j.left=((a.Y-b.Y)*math.cos(h)-(a.X-b.X)*math.sin(h)<=0) and 1 or 2
+                    local v=j.left==1 and a or b
+                    j.rest={X=v.X,Y=v.Y,Z=v.Z}
+                end
+                local right=j.left==1 and b or a
+                p["TrackedController"..j.left.."Location"]={X=right.X+x*math.cos(yaw)-y*math.sin(yaw),
+                    Y=right.Y+x*math.sin(yaw)+y*math.cos(yaw),Z=right.Z+secondary.Z-primary.Z}
+            end)
+        end
+        if not j.attachRequested then
+            local a=sig(p,"LeftHandWantsAttach")
+            if a and #a==0 then pcall(function()p:LeftHandWantsAttach()end) end
+            j.attachRequested=true
+        end
+        local held=query(p,"IsStabilizingWeapon")
+        if held==nil then held=get(function()return g.bIsStabilized end) end
+        return held==true or name(slot(p,4))==j.gun
+    end
+    local function offhand(p,g,j)
+        if g and j.charging then pcall(function()g:SetSecondaryTriggerValue(0.0)end) end
+        if j.rest then pcall(function()p["TrackedController"..j.left.."Location"]=j.rest end) end
+        for k,v in pairs(j.saved or {}) do pcall(function()p[k]=v end) end
+    end
+    local function charge(c,p,ps,g,j,t,done)
+        if get(function()return c:IsFiring()end)==true then
+            local stopFire=sig(c,"StopFireEquippedWeapon")
+            if not stopFire or #stopFire~=0 then return done("native fire") end
+            c:StopFireEquippedWeapon()
+        end
+        j.gripStart=j.gripStart or t
+        if not grip(p,g,j) then
+            if j.charging or t-j.gripStart>1 then done("left grip unavailable") end
+            return
+        end
+        if not j.charging then
+            if not funded(p,ps,g) then return done("energy unavailable") end
+            j.charging=t
+            if type(j.saved.LeftTriggerAxisValue)=="number" then p.LeftTriggerAxisValue=1.0 end
+            if g:SetSecondaryTriggerValue(1.0)==false then return done("charge rejected") end
+            log("AI alt grip + left trigger "..j.id)
+            return
+        end
+        local pct=query(g,"GetCurrentChargePct") or get(function()return g.ChargePct end)
+        local full=get(function()return g.bIsCharged end)
+        if full~=true and not (type(pct)=="number" and pct>=.999 and pct<=1) then return end
+        local energy=query(ps,"GetSkillEnergy") or query(p,"GetSkillEnergy") or get(function()return ps.SkillEnergy end)
+        local cost=query(g,"GetEnergyToFire")
+        if query(g,"HasEnoughEnergyToFire")==false or (type(energy)=="number" and type(cost)=="number" and energy<cost) or query(p,"CanFireWeapons")==false then return done("fire blocked") end
+        j.mode="trigger"
+        if g:SetPrimaryTriggerValue(1.0)==false then return done("trigger rejected") end
+        j.untilTime=t+.22
+        log("AI alt charged right trigger "..j.id.." "..short(j.gun))
+    end
+    local function compact(g)
+        if not g then return false end
+        local id=normalize(short(name(g)))
+        return id:find("smg",1,true) or id:find("pistol",1,true) or id:find("sidearm",1,true)
+            or id:find("handcannon",1,true) or id:find("revolver",1,true)
+    end
+    local function leftSlot(p,g)
+        for _,method in ipairs({"SetActorInAttachmentSlot_Common","SetActorInAttachmentSlot"}) do
+            local args=sig(p,method)
+            if args then
+                local vals,object,index,ok={},false,false,true
+                for i,v in ipairs(args) do
+                    if v[2]=="ObjectProperty" and not object then vals[i]=g object=true
+                    elseif (v[2]=="EnumProperty" or v[2]=="ByteProperty") and not index then vals[i]=4 index=true
+                    elseif v[2]=="BoolProperty" then vals[i]=false
+                    else ok=false end
+                end
+                if ok and object and index then
+                    pcall(function()p[method](p,table.unpack(vals,1,#args))end)
+                    if name(slot(p,4))==name(g) then return true end
+                end
+            end
+        end
+    end
+    local function pairType(g)
+        if not g then return end
+        local kind=family(short(name(g))) or classify(g,name(g))
+        if kind=="smg" then return "smg" end
+        if kind=="cannon" or kind=="pistol" then return "pistol" end
+    end
+    local function reloadPair(g,j,key,t)
+        if get(function()return g:GetAmmoInClip()end)~=0 then
+            if j[key] then log("AI dual refilled "..j.id.." "..key) end
+            j[key],j[key.."Next"]=nil,nil
+            return false
+        end
+        if t<(j[key] or 0) or query(g,"IsReloading")==true then return true end
+        j[key]=t+2.5
+        local methods={"AI_Reload","Reload","StartReload","ServerReload"}
+        for step=0,#methods-1 do
+            local index=((j[key.."Next"] or 1)+step-1)%#methods+1
+            local method=methods[index]
+            local args=sig(g,method)
+            if args and #args==0 then
+                local ok,result=pcall(function()return g[method](g)end)
+                if ok and result~=false then
+                    j[key.."Next"]=index+1
+                    log("AI dual reload "..j.id.." "..key.." "..method)
+                    return true
+                end
+            end
+        end
+        if not j.reloadWarning then log("AI dual reload unavailable "..j.id) j.reloadWarning=true end
+        return true
+    end
+    local function drawPartner(p,g,j)
+        for _,i in ipairs({3,0,2,5}) do
+            local candidate=slot(p,i)
+            if candidate and name(candidate)~=name(g) and pairType(candidate)==j.pairType
+                and (not j.leftName or name(candidate)==j.leftName) then
+                if swap(p,4,i) then
+                    local held=slot(p,4)
+                    if name(held)==name(candidate) then j.leftStore=i return held end
+                end
+                return nil,true
+            end
+        end
+    end
+    local function pairGun(p,g,j)
+        local other=slot(p,4)
+        if other then
+            if name(other)~=name(g) and (short(name(other))==short(name(g)) or (j.pairType and pairType(other)==j.pairType)) then return other end
+            return
+        end
+        if ref(function()return p:GetActorInAttachSlot(4)end) then return end
+        if j.pairType then
+            local held,failed=drawPartner(p,g,j)
+            if held or failed then return held end
+        end
+        local cls=ref(function()return g:GetClass()end)
+        local w=ref(function()return p:GetWorld()end)
+        if not cls or not w then return end
+        local copy=ref(function()return w:SpawnActor(cls,at(p),p:K2_GetActorRotation())end)
+        if not copy or name(copy)==name(g) then return end
+        pcall(function()copy:SetLifeSpan(6)end)
+        pcall(function()copy:SetOwner(p)end)
+        pcall(function()copy.Instigator=p end)
+        pcall(function()copy:SetActorEnableCollision(false)end)
+        if not leftSlot(p,copy) then
+            pcall(function()copy:K2_DestroyActor()end)
+            return
+        end
+        pcall(function()copy:SetActorHiddenInGame(false)end)
+        j.createdLeft=true
+        return copy
+    end
+    local function dualTick(c,p,target,gun,j,t,done)
+        if not j.leftName then
+            local left=pairGun(p,gun,j)
+            if not left then
+                if j.ranged then j.dual=false return end
+                return done("offhand unavailable")
+            end
+            j.leftName=name(left)
+            log("AI dual equipped "..j.id.." "..short(j.gun))
+            return
+        end
+        local left=slot(p,4)
+        if not left and j.pairType and not ref(function()return p:GetActorInAttachSlot(4)end) then
+            left=drawPartner(p,gun,j)
+        end
+        if name(left)~=j.leftName then return done("offhand changed") end
+        if j.mode or j.leftMode then
+            if t<j.pauseAt then return end
+            if j.leftMode then pcall(release,left,j.leftMode) end
+            if j.mode then pcall(release,gun,j.mode) end
+            j.mode,j.leftMode=nil,nil
+            return
+        end
+        local waitingLeft,waitingRight
+        if j.pairType then
+            waitingLeft=reloadPair(left,j,"leftReload",t)
+            waitingRight=reloadPair(gun,j,"rightReload",t)
+            if (waitingLeft or waitingRight) and not j.extended then
+                j.extended=true
+                j.deadline=math.max(j.deadline,t+4)
+                if j.createdLeft then pcall(function()left:SetLifeSpan(6)end) end
+            end
+        end
+        if get(function()return p:CanFireWeapons()end)==false then return end
+        for _,item in ipairs({{left,"leftMode"},{gun,"mode"}}) do
+            local weapon,key=item[1],item[2]
+            if not (key=="leftMode" and waitingLeft or key=="mode" and waitingRight)
+                and get(function()return weapon:GetAmmoInClip()end)~=0 and
+                (key=="leftMode" or get(function()return c:IsFiring()end)~=true) then
+                local mode=fireMode(weapon,false)
+                if mode then
+                    j[key]=mode
+                    if mode=="trigger" then weapon:SetPrimaryTriggerValue(1.0)
+                    elseif mode=="target" then weapon:AI_Fire(target)
+                    else weapon:AI_Fire() end
+                end
+            end
+        end
+        j.pauseAt=t+.32
+        if not j.leftMode and not waitingLeft then return done("left empty or unsupported") end
+    end
     local function stop(s,key,job,c,p,why)
         s.weaponJobs[key]=nil
         if p then
             local gun=not job.vod and slot(p,job.hand)
             if job.bow and job.bowSide and name(gun)==job.gun then pcall(drawHands,p,job,0,true) end
             if job.vod then
+                pcall(extendArm,p,job,0)
                 punchRelease(p,job)
+                pcall(guard,p,nil,false,0,job)
             elseif job.mode then
                 for _,i in ipairs({job.hand,0,3,2,5,1,4}) do
                     local check=slot(p,i)
                     if check and name(check)==job.gun then pcall(release,check,job.mode) break end
                 end
+            end
+            if job.dual then
+                local left=slot(p,4)
+                if left and name(left)==job.leftName then
+                    if job.leftMode then pcall(release,left,job.leftMode) end
+                    if job.leftStore and not slot(p,job.leftStore) and not ref(function()return p:GetActorInAttachSlot(job.leftStore)end) and why~="burst finished" then swap(p,4,job.leftStore) end
+                    if job.createdLeft then
+                        leftSlot(p,nil)
+                        pcall(function()left:K2_DestroyActor()end)
+                    end
+                end
+                log("AI dual end "..job.id.." "..why)
+            end
+            if job.alt then
+                local held
+                for _,i in ipairs({1,4,0,3,2,5}) do
+                    local candidate=slot(p,i)
+                    if name(candidate)==job.gun then held=candidate break end
+                end
+                offhand(p,held,job)
+                log("AI alt end "..job.id.." "..why)
             end
             if (job.point and not valid(get(function()return c:GetFocusActor()end))) or (job.focus and name(get(function() return c:GetFocusActor() end))==job.target) then
                 pcall(function() c:K2_ClearFocus() end)
@@ -3140,9 +5226,9 @@ local teamWeapons=(function()
         local support=kind=="heal" or kind=="buff"
         if kind=="leech" and (health(p) or 1)>.85 then return end
         for _,v in ipairs(live) do
-            if v.pos and v.team==(support and r.team or 1-r.team) then
+            if v.pos and ((support and v.team==r.team) or (not support and tri.foe(r.team,v.team))) then
                 local d=distance(r.pos,v.pos)
-                if d<1900 and (support or d>700) and math.abs(r.pos.Z-v.pos.Z)<350 then
+                if d<(kind=="smoke" and 2700 or 1900) and (support or d>(kind=="smoke" and 350 or 700)) and math.abs(r.pos.Z-v.pos.Z)<350 then
                     local body=v==r and p or botBody(v.c,v.h.body)
                     if body and (v==r or los(r.c,body)) then
                         local ratio=health(body)
@@ -3175,6 +5261,53 @@ local teamWeapons=(function()
             log("AI grenade "..r.id.." "..msg)
         end
     end
+    -- Resolve the reflected RPC object type instead of assuming every build takes an actor.
+    local function throwObject(g,arg)
+        if not (arg[3] or ""):lower():find("absorbablecomponent",1,true) then return g end
+        return ref(function()return g.GrenadeAbsorbable end)
+            or ref(function()return g.AbsorbableComp end)
+            or ref(function()return g.AbsorbableComponent end)
+    end
+    local function pouchAction(bag,action,g)
+        local a=sig(bag,action)
+        if not a or #a~=1 or a[1][2]~="ObjectProperty" then return false end
+        local ok,res=pcall(function()return bag[action](bag,g)end)
+        return ok and res~=false
+    end
+    local function drawGrenade(p,bag,g,n,start,v)
+        local remove=sig(bag,"RemoveGrenade")
+        local add=sig(bag,"AddGrenade")
+        if not remove or not add or #remove~=1 or #add~=1 or remove[1][2]~="ObjectProperty"
+            or add[1][2]~="ObjectProperty" then return false,"unsupported pouch" end
+        local _,hand=ref(function()return p:GetActorInAttachSlot(4)end)
+        if not empty(hand) then return false,"left hand busy" end
+        if not pouchAction(bag,"RemoveGrenade",g) then return false,"draw rejected" end
+        local nextItem,state=ref(function()return bag:GetNextAvailableGrenade()end)
+        if name(nextItem)==name(g) then return false,"still stored" end
+        local function rollback(why)
+            if valid(g) and not dead(g) then pouchAction(bag,"AddGrenade",g) end
+            return false,why
+        end
+        if not nextItem and not empty(state) then return rollback("unknown pouch state") end
+        if not valid(g) or dead(g) then return false,"item retired" end
+        local parent,attached=ref(function()return g:GetAttachParentActor()end)
+        if parent then
+            if name(parent)~=name(bag) and name(parent)~=name(p) then return rollback("unexpected parent") end
+            pcall(function()g:K2_DetachFromActor(1,1,1)end)
+            parent,attached=ref(function()return g:GetAttachParentActor()end)
+        end
+        if not empty(attached) then return rollback("detach failed") end
+        local len=math.sqrt(v.X*v.X+v.Y*v.Y)
+        if len>0 then
+            local out={X=start.X+85*v.X/len,Y=start.Y+85*v.Y/len,Z=start.Z}
+            local hit={}
+            local ok,moved=pcall(function()return g:K2_SetActorLocation(out,true,hit,false)end)
+            if hit.bBlockingHit then return rollback("obstructed") end
+            if ok and moved~=false then start.X,start.Y=out.X,out.Y end
+        end
+        pcall(function()g:SetActorHiddenInGame(false)end)
+        return true,"detached"
+    end
     local function toss(s,r,p,live,t)
         if t<(r.h.throwAt or 0) or t-s.active<6 or t<((s.throwTeam or {})[r.team] or 0) then return end
         r.h.throwAt=t+2.5
@@ -3182,7 +5315,7 @@ local teamWeapons=(function()
         if not count or #count~=0 then return end
         local n=get(function()return p:GetCurrentGrenadeCount()end)
         if type(n)~="number" or n<=0 then grenadeLog(r,"empty count="..tostring(n)) return end
-        if get(function() return p.bForceGrenadesDisabled end)==true or get(function()return r.c:IsFiring()end)==true then return end
+        if get(function() return p.bForceGrenadesDisabled end)==true then return end
         local args=sig(p,"ServerThrowAbsorbable")
         local slots=sig(p,"GetActorInAttachSlot")
         if not slots or #slots~=1 or not (slots[1][2]=="EnumProperty" or slots[1][2]=="ByteProperty") then return end
@@ -3201,14 +5334,67 @@ local teamWeapons=(function()
         local values,seen={},{}
         for i,v in ipairs(args) do
             local k,ty=v[1]:lower(),v[2]
-            if ty=="ObjectProperty" and (k=="absorbabletothrow" or k=="thrownactor") then values[i]=g seen.item=true
+            if ty=="ObjectProperty" and (k=="absorbabletothrow" or k=="thrownactor") then values[i]=throwObject(g,v) seen.item=values[i]~=nil
             elseif ty=="StructProperty" and (k=="initiallocation" or k=="initialthrowposition" or k=="throwposition") then values[i]=start seen.pos=true
             elseif ty=="StructProperty" and (k=="initialvelocity" or k=="initialthrowvelocity" or k=="throwvelocity") then values[i]=velocity seen.vel=true
             elseif ty=="FloatProperty" and k=="servertimewhenthrown" then values[i]=t
             else return end
         end
         if not (seen.item and seen.pos and seen.vel) then return end
+        if get(function()return r.c:IsFiring()end)==true then
+            local stopFire=sig(r.c,"StopFireEquippedWeapon")
+            if not stopFire or #stopFire~=0 then return end
+            r.c:StopFireEquippedWeapon()
+        end
+        -- Never prime a stored item or invoke a slot-wide trigger.
+        if query(g,"IsPrimedForThrow")==true then return end
+        local item=name(g)
+        local drawn,reason=drawGrenade(p,pouch,g,n,start,velocity)
+        local proxy=false
+        if not drawn and reason=="unsupported pouch" then
+            -- Separate world actor. Never pass the inventory item to throw or trigger calls.
+            local world=ref(function()return p:GetWorld()end) or ref(function()return r.ps:GetWorld()end)
+            local cls=ref(function()return g:GetClass()end)
+            local speed=math.sqrt(velocity.X^2+velocity.Y^2)
+            if not world or not cls or speed<1 then return grenadeLog(r,desc.." no launch context") end
+            local _,hand=ref(function()return p:GetActorInAttachSlot(4)end)
+            if not empty(hand) then return grenadeLog(r,desc.." left hand busy") end
+            local spawn={X=start.X+95*velocity.X/speed,Y=start.Y+95*velocity.Y/speed,Z=start.Z}
+            local copy=ref(function()return world:SpawnActor(cls,spawn,{Pitch=0,Yaw=math.deg(math.atan(velocity.Y,velocity.X)),Roll=0})end)
+            if not copy or name(copy)==item then return grenadeLog(r,desc.." spawn failed") end
+            local function discard()
+                pcall(function()copy:K2_DestroyActor()end)
+                grenadeLog(r,desc.." copy rejected")
+            end
+            pcall(function()copy:SetLifeSpan(9)end)
+            local _,parent=ref(function()return copy:GetAttachParentActor()end)
+            local loc=at(copy)
+            if not empty(parent) or not loc or distance(loc,spawn)>100 then return discard() end
+            pcall(function()copy:SetOwner(p)end)
+            pcall(function()copy.Instigator=p end)
+            pcall(function()copy:SetActorHiddenInGame(false)end)
+            pcall(function()copy:SetActorEnableCollision(true)end)
+            for i,arg in ipairs(args) do
+                if arg[2]=="ObjectProperty" then
+                    values[i]=throwObject(copy,arg)
+                    if not values[i] then return discard() end
+                elseif values[i]==start then values[i]=loc end
+            end
+            g,item,start,proxy,reason=copy,name(copy),loc,true,"world actor"
+        elseif not drawn then return grenadeLog(r,desc.." draw="..reason) end
+        grenadeLog(r,desc.." draw="..reason)
         local ok,result=pcall(function()return p:ServerThrowAbsorbable(table.unpack(values))end)
+        if proxy and valid(g) and not dead(g) then
+            log("AI grenade world actor "..r.id.." nativeCall="..tostring(ok and result~=false))
+            ok,result=true,true
+        end
+        if ok and result~=false then
+            s.flights=s.flights or {}
+            s.flights[name(r.ps)]={id=r.id,body=r.h.body,item=item,team=r.team,
+                origin=start,velocity=velocity,n=n,since=t,desc=desc,actorClass=short(item),proxy=proxy}
+        elseif not proxy and valid(g) and not dead(g) then
+            pouchAction(pouch,"AddGrenade",g)
+        end
         r.h.throwAt=t+16
         s.throwTeam=s.throwTeam or {}
         s.throwTeam[r.team]=t+3
@@ -3217,14 +5403,220 @@ local teamWeapons=(function()
         return ok and result~=false
     end
 
+    function api.watchDrone(s,w,live,t)
+        local ball
+        for _,b in ipairs(list("CaptureBall")) do
+            if same(b,w) then
+                if ball then s.drone=nil return end
+                ball=b
+            end
+        end
+        local a=ball and at(ball)
+        if not a or get(function()return ball.bSelfDestructActivated end)==true or get(function()return ball:IsHidden()end)==true
+            or ref(function()return ball:GetAttachParentActor()end)
+            or ref(function()return ball:GetOwner()end) then s.drone=nil return end
+        local j=s.drone
+        if not j or j.id~=name(ball) or distance(a,j.a)>25 then
+            s.drone={id=name(ball),a=a,start=t,near=0}
+            return
+        end
+        local near=false
+        for _,r in ipairs(live) do
+            if distance(a,r.pos)<175 then
+                if r.ps.bDoingObjective then s.drone=nil return end
+                near=true
+            end
+        end
+        if not near then j.near=0 return end
+        j.near=j.near+1
+        if j.near<3 or t-j.start<10 or t<(j.retry or 0) then return end
+        j.retry=t+15
+        local col=ref(function()return ball.GrabCollider end)
+        if not col then
+            local class=ref(function()return StaticFindObject("/Script/Engine.PrimitiveComponent")end)
+            if class then
+                local parts=ball:K2_GetComponentsByClass(class)
+                local function check(c)
+                    if valid(c) and name(c):lower():find("grabcollider",1,true) then col=c end
+                end
+                if type(parts)=="table" then for _,c in pairs(parts) do check(c) end
+                else parts:ForEach(function(_,item)check(item:get())end) end
+            end
+        end
+        if not col then log("Uplink stationary drone: grab collider unavailable") return end
+        if col:GetCollisionEnabled()==0 then col:SetCollisionEnabled(1) end
+        if col:GetGenerateOverlapEvents() then col:SetGenerateOverlapEvents(false) end
+        col:SetGenerateOverlapEvents(true)
+        log("Uplink refreshed drone pickup overlaps after "..math.floor(t-j.start).."s stationary")
+    end
+    function api.calimaDirection(p,c,x,y)
+        local v=get(function()return p:GetVelocity()end)
+        if v then
+            local speed=math.sqrt(v.X*v.X+v.Y*v.Y)
+            if speed>10 then return v.X/speed,v.Y/speed,"velocity" end
+        end
+        local yaw=get(function()return p:GetBaseAimRotation().Yaw end)
+            or get(function()return c:GetControlRotation().Yaw end)
+        if yaw then return math.cos(math.rad(yaw)),math.sin(math.rad(yaw)),"view" end
+        local f=get(function()return p:GetActorForwardVector()end)
+        if f then
+            local d=math.sqrt(f.X*f.X+f.Y*f.Y)
+            if d>.01 then return f.X/d,f.Y/d,"forward" end
+        end
+        return x,y,"targetEstimate"
+    end
+    function api.tryDash(s,r,live,t)
+        if r.human or not r.live or not r.pos or r.h.stable<1 or not s.active or t-s.active<.4 or
+            not name(r.c):find("BotAIController",1,true) or not r.h.body or
+            not (r.h.body:find("ARCL6_PlayerCharacter",1,true) or r.h.body:find("Infiltrator_PlayerCharacter",1,true)) then return end
+        local key=name(r.ps)
+        if t<(r.h.dashAt or 0) or s.dashes and s.dashes[key] then return end
+        local function blocked(reason)
+            if t>=(r.h.dashLogAt or 0) then
+                log("AI dash deferred "..r.id.." "..reason)
+                r.h.dashLogAt=t+5
+            end
+        end
+        if api.busy(s,key,r.ps) then return blocked("objective or held skill") end
+        local p=botBody(r.c,r.h.body)
+        if not p then return blocked("pawn") end
+        local arc=r.h.body:find("ARCL6_PlayerCharacter",1,true)
+        local foe,range=enemy(r,live,4200)
+        local travel=not foe or range>(arc and 3600 or 2600)
+        local velocity=get(function()return p:GetVelocity()end)
+        local pace=velocity and math.sqrt(velocity.X^2+velocity.Y^2) or 0
+        if travel then
+            if pace<300 then return end
+            if r.h.runBody~=r.h.body then
+                r.h.runBody,r.h.runReady=r.h.body,t+.1+draw(55)/100
+            end
+            if t<r.h.runReady then return end
+        end
+        if s.evasion and s.evasion[key] then return blocked("evasion") end
+        if not api.grounded(p) then return blocked("airborne") end
+        if query(p,"IsDashing")==true then return blocked("already dashing") end
+        local skill=ref(function()return p.QuickSkill end)
+        local state=skill and query(skill,"CanActivate")
+        local dx,dy,limit,direction
+        if travel then
+            dx,dy=velocity.X/pace,velocity.Y/pace
+            limit,direction=arc and 1200 or 800,"route"
+        else
+            dx,dy=foe.pos.X-r.pos.X,foe.pos.Y-r.pos.Y
+            local len=math.sqrt(dx*dx+dy*dy)
+            if len<250 then return blocked("too close") end
+            dx,dy=dx/len,dy/len
+            direction="target"
+            limit=math.min(arc and 1200 or 800,len-200)
+            if arc and len<1450 and (skill or get(function()return p.QuickSkillPressed end)) then
+                local side=draw(2)==1 and -1 or 1
+                if side==r.h.lastBoostSide then side=-side end
+                r.h.lastBoostSide=side
+                local toward=len<600 and -.35 or .4
+                local scale=math.sqrt(1+toward*toward)
+                dx,dy=(toward*dx-side*dy)/scale,(toward*dy+side*dx)/scale
+                limit,direction=1200,"combat diagonal"
+            end
+        end
+        if not arc and not travel then
+            local x,y,source=api.calimaDirection(p,r.c,dx,dy)
+            if x*dx+y*dy<.9 then limit=800 end
+            dx,dy,direction=x,y,source
+        end
+        local component
+        local input,release
+        local press=sig(p,"QuickSkillPressed")
+        local up=sig(p,"QuickSkillReleased")
+        local paired=press and #press==0 and up and #up==0
+        local lead=arc and paired and state==8
+        if lead then
+            if query(p,"CanUseSkills")==false or get(function()return p:IsQuickSkillActive(false)end)==true
+                or get(function()return p:IsPreviewingDeploySkillLocation()end)==true then return blocked("sprint restricted") end
+            local target=not travel and botBody(foe.c,foe.h.body)
+            if target then pcall(function()r.c:K2_SetFocus(target)end) end
+            input="sprint"
+        elseif skill or paired then
+            local native=skill and sig(skill,"ActivateSkill")
+            local finish=skill and sig(skill,"DeactivateSkill")
+            local direct=native and #native==0 and finish and #finish==0
+                and (state==nil or allowed(skill))
+            if get(function()return p:IsQuickSkillActive(false)end)==true
+                or get(function()return skill:IsSkillActive(false)end)==true
+                or query(p,"CanUseSkills")==false or query(p,"IsQuickSkillAvailable")==false
+                or (not direct and query(p,"CanUseQuickSkill")==false) then
+                r.h.dashAt=t+.5
+                return blocked("unavailable "..name(skill).." state="..tostring(state))
+            end
+            if get(function()return p:IsPreviewingDeploySkillLocation()end)==true and
+                (not direct or get(function()return p:IsDeploySkillActive()end)==true) then
+                return blocked("deploy preview")
+            end
+            local target=not travel and botBody(foe.c,foe.h.body)
+            if arc then
+                if target then pcall(function()r.c:K2_SetFocus(target)end) end
+                pcall(function()p:AddMovementInput({X=dx,Y=dy,Z=0},1,true)end)
+            end
+            if paired and readySkill(p,true) then
+                input,release="QuickSkillPressed","QuickSkillReleased"
+            elseif direct then
+                component=name(skill)
+                input,release="ActivateSkill","DeactivateSkill"
+                local button=sig(skill,"ButtonReleased")
+                if button and #button==0 then release="ButtonReleased" end
+            elseif paired then
+                input,release="QuickSkillPressed","QuickSkillReleased"
+            else
+                local act=sig(p,"ActivateQuickSkill")
+                if not act or #act~=0 or (state~=nil and not allowed(skill)) then return end
+                input="ActivateQuickSkill"
+                local stop=sig(p,"DeactivateQuickSkill")
+                if stop and #stop==0 then release="DeactivateQuickSkill" end
+            end
+            local owner=component and skill or p
+            local ok,result=pcall(function()return owner[input](owner)end)
+            if not ok or result==false then
+                r.h.dashAt=t+1
+                log("AI dash rejected "..r.id.." "..tostring(result))
+                return
+            end
+        end
+        do
+            r.h.dashAt=t+(arc and 6 or 4)
+            r.h.routeSlideAt=t+1.6+draw(60)/100
+            s.dashes=s.dashes or {}
+            s.dashes[key]={id=r.id,team=r.team,body=r.h.body,controller=name(r.c),
+                direction=direction,arc=arc~=nil,input=input,release=release,component=component,lead=lead,hold=arc and .65 or .04,
+                active=get(function()return skill:IsSkillActive(false)end)==true,
+                moving=get(function()return p:IsDashing()end)==true,
+                start=t,last=t,x=r.pos.X,y=r.pos.Y,dx=dx,dy=dy,
+                length=limit,speed=arc and 3600 or 3000}
+            if lead then sprint(p,s.dashes[key],true) end
+            log("AI dash request "..r.id.." "..(skill and short(name(skill)) or "unknown").." via="..(input or "fallback").." direction="..direction)
+            return true
+        end
+    end
+    local function rangedSlot(guns,calima)
+        local shotgun,side=false,nil
+        for _,i in ipairs({1,3,0,2,5}) do
+            local g=guns[i]
+            if g then
+                local kind=family(short(name(g))) or classify(g,name(g))
+                if kind=="shotgun" then shotgun=true end
+                if not side and ((calima and kind=="smg") or (not calima and (kind=="pistol" or kind=="cannon")))
+                    and rating(g,2100)>=0 then side=i end
+            end
+        end
+        if not calima or shotgun then return side end
+    end
     function api.plan(s,r,live,t)
-        if r.human or not r.live or not r.pos or r.h.stable<2 or t-s.active<3 or (r.team~=0 and r.team~=1)
+        if r.human or not r.live or not r.pos or r.h.stable<2 or t-s.active<3 or (r.team~=0 and r.team~=1 and not (s.trial and tri.palette[r.team]))
             or not name(r.c):find("BotAIController",1,true) then return false end
         local key=name(r.ps)
         if s.weaponJobs and s.weaponJobs[key] then return true end
         if (s.held and s.held[key]) or t<(r.h.weaponNext or 0) or get(function() return r.ps.bDoingObjective end)==true then return false end
         local p=botBody(r.c,r.h.body)
         if not p or get(function() return p:IsPreviewingDeploySkillLocation() end)==true then return false end
+        if s.dashes and s.dashes[key] then return true end
         local chi=chiSupport and (r.h.body:find("Bones_PlayerCharacter",1,true) or field(function()return r.ps:GetProfession()end)=="Bones")
         local bow=r.h.body:find("Vampire_PlayerCharacter",1,true)
         local vod=r.h.body:find("Profession8_PlayerCharacter",1,true) or r.h.body:find("VOD_PlayerCharacter",1,true)
@@ -3238,7 +5630,9 @@ local teamWeapons=(function()
 
         end
         local heal=before~=nil
-        if not target and (chi or vod or bow or (useBotSecondaries and t>=(r.h.switchAfter or 0))) then target,d=enemy(r,live,bow and 7500 or nil) end
+        local calima=r.h.body:find("Infiltrator_PlayerCharacter",1,true) or r.h.body:find("Calima_PlayerCharacter",1,true)
+        local rangeRole=useBotSecondaries and (calima or r.h.body:find("Salters_PlayerCharacter",1,true))
+        if not target and (chi or vod or bow or rangeRole or (useBotSecondaries and t>=(r.h.switchAfter or 0))) then target,d=enemy(r,live,bow and 7500 or nil) end
         if vod then
             s.brawlers=s.brawlers or {}
             local m=s.brawlers[key]
@@ -3247,11 +5641,13 @@ local teamWeapons=(function()
                 s.brawlers[key]=m
             end
             m.untilTime=t+4.5
-            m.seek,m.foe=target and name(target.ps),target and target.h.body
-            if target and d<=vodBrake then sprint(p,m,false) end
+            if target then
+                m.seek,m.foe=name(target.ps),target.h.body
+                sprint(p,m,d>vodReach)
+            end
         end
         if vod and target and d<=vodReach then
-            pcall(function()r.c:StopMovement()end)
+            if d<=vodReach then pcall(function()r.c:StopMovement()end) end
             s.weaponJobs=s.weaponJobs or {}
             s.weaponJobs[key]={id=r.id,team=r.team,body=r.h.body,controller=name(r.c),
                 target=target.h.body,targetKey=name(target.ps),foe=target.id,vod=true,
@@ -3259,9 +5655,34 @@ local teamWeapons=(function()
             r.h.leftFirst=not r.h.leftFirst
             return true
         end
-        if not heal then
+        if api.harderBots and not heal then
             local ok,thrown=pcall(toss,s,r,p,live,t)
             if not ok then grenadeLog(r,"error "..tostring(thrown):sub(1,110)) elseif thrown then return true end
+        end
+        local ranged,loadout
+        if rangeRole and target and d and d>2000 then
+            loadout=inventory(p,r)
+            ranged=rangedSlot(loadout,calima)
+        end
+        if rangeRole and not ranged and t<(r.h.switchAfter or 0) then target,d=nil,nil end
+        local pairEligible=not chi and not bow and not vod and not r.h.body:find("Bones_PlayerCharacter",1,true)
+        local preferPair=ranged or pairEligible and target and (compact(slot(p,1)) or (d and d<=1800 and compact(slot(p,3))))
+        if not heal and not bow and not vod then
+            local foe,range=enemy(r,live,4200)
+            if api.tryDash(s,r,live,t) then return true end
+            if not preferPair and foe and range>300 and t>=(r.h.altAt or 0) and query(p,"IsReloading")==true then return false end
+            if not preferPair and foe and range>300 and t>=(r.h.altAt or 0) then
+                r.h.altAt=t+2
+                local g=slot(p,1)
+                if g and not medic(g) and (query(g,"GetAmmoInClip") or 1)>0 and input(g,"SetSecondaryTriggerValue")
+                    and input(g,"SetPrimaryTriggerValue") and funded(p,r.ps,g) then
+                    r.h.altAt=t+10
+                    s.weaponJobs=s.weaponJobs or {}
+                    s.weaponJobs[key]={id=r.id,team=r.team,body=r.h.body,controller=name(r.c),hand=1,alt=true,
+                        gun=name(g),target=foe.h.body,targetKey=name(foe.ps),since=t,deadline=t+4}
+                    return true
+                end
+            end
         end
         if (bow or vod) and t>=(r.h.chase or 0) then
             local prev=r.h.routeStart
@@ -3281,7 +5702,7 @@ local teamWeapons=(function()
             if not target and t>=(r.h.chase or 0) then
                 local lead,best
                 for _,v in ipairs(live) do
-                    if v.team==1-r.team and v.pos then
+                    if tri.foe(r.team,v.team) and v.pos then
                         local d=distance(v.pos,r.pos)
                         if not best or d<best then lead,best=v,d end
                     end
@@ -3295,6 +5716,7 @@ local teamWeapons=(function()
                     if vod then
                         local m=s.brawlers[key]
                         m.seek,m.foe=name(lead.ps),lead.h.body
+                        sprint(p,m,true)
                     end
                     log("AI seek "..r.id.." toward "..lead.id)
                     return true
@@ -3328,7 +5750,7 @@ local teamWeapons=(function()
         end
         if not target then return false end
         if vod then
-            if d<4500 and t>=(r.h.chase or 0) then
+            if t>=(r.h.chase or 0) then
                 r.h.chase=t+.55
                 local foe=botBody(target.c,target.h.body)
                 if foe then pcall(function()
@@ -3337,7 +5759,7 @@ local teamWeapons=(function()
             end
             return false
         end
-        local guns=inventory(p,r)
+        local guns=loadout or inventory(p,r)
         local hand=guns[1] and 1 or (guns[4] and 4)
         if bow and not hand then
             guns[-1]=slot(p,-1)
@@ -3350,8 +5772,22 @@ local teamWeapons=(function()
             end
             return false
         end
+        local pair
+        if pairEligible and hand==1 and not ranged then
+            if calima and pairType(guns[1])=="smg" then
+                pair="smg"
+                for _,g in pairs(guns) do
+                    if (family(short(name(g))) or classify(g,name(g)))=="shotgun" then pair=nil break end
+                end
+            elseif (r.h.body:find("ARCL6_PlayerCharacter",1,true) or r.h.body:find("Hunter_PlayerCharacter",1,true) or r.h.body:find("Evander_PlayerCharacter",1,true))
+                and pairType(guns[1])=="pistol" then pair="pistol" end
+        end
         local store,gun
-        if heal then
+        if pair then gun=guns[1]
+        elseif ranged then
+            gun=guns[ranged]
+            if hand~=ranged then store=ranged end
+        elseif heal then
             for _,i in ipairs({1,4,0,3,2,5}) do
                 if guns[i] and medic(guns[i]) then
                     gun=guns[i]
@@ -3380,8 +5816,19 @@ local teamWeapons=(function()
                 end
             end
             if chi and not gun and not medic(guns[hand]) and score>=0 then gun=guns[hand] end
+            if pairEligible and hand==1 then
+                if compact(guns[1]) and score>=0 then store,gun=nil,guns[1]
+                elseif d<=1800 then
+                    for _,i in ipairs({3,0,2,5}) do
+                        if compact(guns[i]) and rating(guns[i],d)>=0 and get(function()return guns[i]:GetClass()end) then
+                            store,gun=i,guns[i] break
+                        end
+                    end
+                end
+            end
             if not gun then return false end
         end
+        local dual=pairEligible and hand==1 and (pair or compact(gun)) and true or false
         local original=name(guns[hand])
         if store then
             if get(function()return p:CanUnholsterWeapons()end)==false then return false end
@@ -3399,10 +5846,10 @@ local teamWeapons=(function()
         s.weaponJobs=s.weaponJobs or {}
         s.weaponJobs[key]={id=r.id,team=r.team,body=r.h.body,controller=name(r.c),hand=hand,store=store,
             gun=name(gun),original=original,target=target.h.body,targetKey=name(target.ps),heal=heal,before=before,
-            bow=bow,since=t,deadline=t+(heal and 4 or bow and 4.75 or 1.8)}
+            pairType=pair,ranged=ranged,dual=dual,bow=bow,since=t,deadline=t+(dual and 4 or heal and 4 or bow and 4.75 or 1.8)}
 
-        r.h.weaponNext=t+(chi and 1 or 2)
-        if not heal then r.h.switchAfter=t+7 end
+        r.h.weaponNext=t+(ranged and .6 or chi and 1 or 2)
+        if not heal and not ranged then r.h.switchAfter=t+(dual and 4 or 7) end
         log("AI weapon "..r.id.." team="..r.team.." "..(heal and "support " or "combat ")..short(name(gun)).." target="..target.id)
         return true
     end
@@ -3432,14 +5879,15 @@ local teamWeapons=(function()
         local c=ps and get(function()return ps:GetOwner()end)
         local p=c and name(c)==j.controller and name(c.PlayerState)==key and botBody(c,j.body) or nil
         local function done(reason) stop(s,key,j,c,p,reason) end
-        if not p or flush or not other or t<j.since then return done("transition") end
-        if get(function()return ps:GetTeam()end)~=j.team or get(function()return other:GetTeam()end)~=(j.heal and j.team or 1-j.team)
+        if not p or flush or not other or t<j.since or (j.alt and s.held and s.held[key]) then return done("transition") end
+        if get(function()return ps:GetTeam()end)~=j.team or not get(function()local k=other:GetTeam() return (j.heal and k==j.team) or (not j.heal and tri.foe(j.team,k)) end)
             or get(function()return ps.bDoingObjective end)==true then return done("role changed") end
         local oc=get(function()return other:GetOwner()end)
         local target=valid(oc) and botBody(oc,j.target)
         if not target then return done("target gone") end
         local a,b=at(p),at(target)
         if not a or not b or distance(a,b)>(j.vod and vodReach or j.heal and 2000 or j.bow and 7800 or 4800) or not los(c,target) then return done("lost target") end
+        if j.ranged and distance(a,b)<=2000 then return done("back in primary range") end
         if j.vod then
             if distance(a,b)<=vodReach then pcall(function()c:StopMovement()end) end
             return punch(c,p,target,j,t,done)
@@ -3449,7 +5897,7 @@ local teamWeapons=(function()
             j.after=hp
             if not fraction or fraction>=.99 then return done("health limit") end
         end
-        if t>=j.deadline or (j.untilTime and t>=j.untilTime) then return done("burst finished") end
+        if t>=j.deadline or (j.untilTime and t>=j.untilTime) then return done(j.alt and not j.mode and "charge timeout" or "burst finished") end
         local gun=slot(p,j.hand)
         if not gun or name(gun)~=j.gun or (get(function()return gun:GetHolstered()end)==true) then
             if j.mode or t-j.since>=.8 then return done("swap failed") end
@@ -3458,21 +5906,25 @@ local teamWeapons=(function()
         if j.bow then return bowTick(c,p,target,gun,j,t,a,b,done) end
         if j.heal and not medic(gun) then return done("not a beam") end
         local focus=name(get(function() return c:GetFocusActor() end))
-        if focus~=j.target and j.heal then
+        if j.alt and j.charging and focus~=j.target then return done("focus changed") end
+        if focus~=j.target and (j.heal or j.alt) then
             j.focus=pcall(function() c:K2_SetFocus(target) end)
             if not j.mode and not j.aimed then j.aimed=true return end
             focus=name(get(function()return c:GetFocusActor()end))
         end
         if focus~=j.target then
-            if j.mode then return done("focus changed") end
+            if j.mode or j.charging then return done("focus changed") end
             if not j.heal and focus~="none/unknown" then return done("native combat") end
             j.focus=pcall(function() c:K2_SetFocus(target) end)
             return
         end
+        if j.dual then return dualTick(c,p,target,gun,j,t,done) end
         if j.mode then
+            if j.alt and not grip(p,gun,j) then return done("grip lost") end
             if j.heal then sustain(c,p,target,gun,j,t) end
             return
         end
+        if j.alt then return charge(c,p,ps,gun,j,t,done) end
         if j.heal and get(function()return c:IsFiring()end)==true then
             if not j.waitBeam then
                 j.waitBeam=t
@@ -3510,9 +5962,9 @@ local teamWeapons=(function()
                 if not j and t>=(m.scan or 0) then
                     m.scan=t+.12
                     local a=at(p)
-                    local nearest,foe,best=nil,nil,1500
+                    local nearest,foe,best=nil,nil,4500
                     for id,op in pairs(players) do
-                        if a and get(function()return op:GetTeam()end)==1-m.team then
+                        if a and tri.foe(m.team,get(function()return op:GetTeam()end)) then
                             local oc=ref(function()return op:GetOwner()end)
                             local actor=oc and ref(function()return oc:K2_GetPawn()end)
                             local b=actor and not dead(actor) and not spectator(name(actor)) and at(actor)
@@ -3526,8 +5978,8 @@ local teamWeapons=(function()
                         local switched=m.seek~=nearest
                         m.seek,m.foe=nearest,name(foe)
                         if best<=vodReach then
-                            sprint(p,m,false)
-                            pcall(function()c:StopMovement()end)
+                            sprint(p,m,best>vodReach)
+                            if best<=vodReach then pcall(function()c:StopMovement()end) end
                             s.weaponJobs=s.weaponJobs or {}
                             j={id=m.id,team=m.team,body=m.body,controller=m.controller,target=m.foe,
                                 targetKey=nearest,foe=short(m.foe),vod=true,left=m.left==true,since=t,
@@ -3536,8 +5988,8 @@ local teamWeapons=(function()
                             s.weaponJobs[key]=j
                             log("AI VOD intercept "..m.id.." cm="..math.floor(best))
                         elseif switched or t>=(m.moveAfter or 0) then
-                            m.moveAfter=t+.55
-                            sprint(p,m,best>vodBrake)
+                            m.moveAfter=t+.35
+                            sprint(p,m,best>vodReach)
                             pcall(function()
                                 StaticFindObject("/Script/AIModule.Default__AIBlueprintHelperLibrary"):SimpleMoveToActor(c,foe)
                             end)
@@ -3556,10 +6008,103 @@ local teamWeapons=(function()
             end
         end
     end
+    -- No stored UObject references. Reacquire only the exact launched actor.
+    local function reviewFlight(f,ps,w,t)
+        local c=ref(function()return ps:GetOwner()end)
+        local p=c and name(c):find("BotAIController",1,true) and botBody(c,f.body)
+        if not p or ps:GetTeam()~=f.team or t<f.since then return "cancelled" end
+        local count=get(function()return p:GetCurrentGrenadeCount()end)
+        if t-f.since>1.6 then return "expired count="..tostring(count) end
+        if type(count)~="number" then return end
+        local bag=ref(function()return p:GetActorInAttachSlot(6)end)
+        if not bag then return end
+        local nextItem,state=ref(function()return bag:GetNextAvailableGrenade()end)
+        if name(nextItem)==f.item or (not nextItem and not empty(state)) then return end
+        local actors=list(f.actorClass)
+        if #actors==0 then actors=list("HandGrenadeBase") end
+        for _,g in ipairs(actors) do
+            if name(g)==f.item and same(g,w) and not dead(g) then
+                local _,parent=ref(function()return g:GetAttachParentActor()end)
+                if not empty(parent) then return end
+                local pos,owner=at(g),at(p)
+                if not pos or not owner then return end
+                if f.arc then
+                    if dist2(pos,f.last)>15^2 or math.abs(pos.Z-f.last.Z)>15 then
+                        f.arc=nil -- native movement took over
+                    else
+                        local dt=math.min(t-f.step,.1)
+                        if dt<=0 then return end
+                        f.step=t
+                        local v=f.velocity
+                        local hit={}
+                        g:K2_AddActorWorldOffset({X=v.X*dt,Y=v.Y*dt,Z=v.Z*dt-490*dt*dt},true,hit,false)
+                        v.Z=v.Z-980*dt
+                        pos=at(g)
+                        if not pos then return "actor lost" end
+                        f.last=pos
+                        if hit.bBlockingHit then f.arc=nil end
+                    end
+                elseif t-f.since>=.12 and dist2(pos,f.origin)<30^2 and not f.assisted then
+                    f.assisted=true
+                    local root=ref(function()return g.RootComponent end)
+                    local physics=get(function()return root:IsSimulatingPhysics()end)
+                    if physics==true then
+                        root:SetPhysicsLinearVelocity(f.velocity,false,FName("None"))
+                        log("AI grenade velocity "..f.id)
+                    elseif (physics==false or f.proxy) and get(function()return g:GetActorEnableCollision()end)==true then
+                        f.arc,f.last,f.step=true,pos,t
+                        log("AI grenade swept throw "..f.id)
+                    end
+                end
+                if f.armed then return not f.arc and "arc finished" or nil end
+                if not pos or not owner or dist2(pos,owner)<550^2 or dist2(pos,f.origin)<550^2 then return end
+                local v=f.velocity
+                if (pos.X-f.origin.X)*v.X+(pos.Y-f.origin.Y)*v.Y<=0 then return end
+                if not f.proxy and count>=f.n and query(g,"IsPrimedForThrow")~=true then
+                    local check=sig(bag,"Contains")
+                    if not check or #check~=1 or check[1][2]~="ObjectProperty" or bag:Contains(g)~=false then return end
+                end
+                if f.proxy then
+                    local trigger=sig(p,"ServerTriggerGrenade")
+                    if trigger and #trigger==1 and trigger[1][2]=="ObjectProperty" and trigger[1][1]:lower():find("grenade") then
+                        p:ServerTriggerGrenade(g)
+                        log("AI grenade triggered launched actor "..f.id)
+                    end
+                end
+                if query(g,"IsPrimedForThrow")==true then
+                    if f.arc then f.armed=true return end
+                    return "already primed in flight"
+                end
+                local prime=sig(g,"SetPrimedForThrow")
+                if not prime or #prime~=1 or prime[1][2]~="BoolProperty" then return "native flight" end
+                g:SetPrimedForThrow(true)
+                if f.arc then
+                    f.armed=true
+                    log("AI grenade prime requested in flight "..f.id)
+                    return
+                end
+                return "prime requested in flight"
+            end
+        end
+    end
+    function api.flights(s,w,t,byName,flush)
+        for key,f in pairs(s.flights or {}) do
+            if flush or not f.review or t-f.review>=.04 or t<f.review then
+            f.review=t
+            local ok,status=true,"cancelled"
+            if not flush and byName[key] then ok,status=pcall(reviewFlight,f,byName[key],w,t) end
+            if not ok or status then
+                s.flights[key]=nil
+                log("AI grenade review "..f.id.." "..f.desc.." "..tostring(status))
+            end
+        end
+        end
+    end
     function api.service(s,w,t,flush)
-        if not next(s.weaponJobs or {}) and not next(s.brawlers or {}) and not next(s.duels or {}) then return end
+        if not next(s.flights or {}) and not next(s.weaponJobs or {}) and not next(s.brawlers or {}) and not next(s.duels or {}) then return end
         local byName={}
         for _,ps in ipairs(list("PlayerState")) do if same(ps,w) then byName[name(ps)]=ps end end
+        api.flights(s,w,t,byName,flush)
         for key,j in pairs(s.weaponJobs or {}) do
             local ok,err=pcall(update,s,key,j,byName[key],byName[j.targetKey],t,flush)
             if not ok then
@@ -3573,6 +6118,7 @@ local teamWeapons=(function()
             if not ok and not m.err then m.err=true log("AI guard error "..tostring(err):sub(1,120)) end
         end
     end
+    api.sprintSignature=function(p)return sig(p,"SetSprintEnabled")end
     return api
 end)()
 
@@ -3585,10 +6131,206 @@ local function tuneAir(m,tune)
         tune(m,"BrakingDecelerationFalling",80)
         tune(m,"bUseSeparateBrakingFriction",false)
 end
+-- Keep the normal tracked-hand locomotion state. Supply only the missing
+-- horizontal travel, using the live walking direction and swept capsule.
+local trackedRun={held=false}
+-- Only claim our own named restriction, or an unset Boolean on the
+-- local character. Never clear another system's named restrictions.
+function trackedRun.native(p,block)
+    local r=trackedRun
+    local id=name(p)
+    if r.owner~=id then r.owner,r.lock,r.checked=id,nil,nil end
+    if block and (r.checked or r.failed==id) then return end
+    if not block and not r.lock then r.checked=nil return end
+    local mode=r.lock
+    if block then
+        local a=teamWeapons.sprintSignature(p)
+        if a and #a==2 then
+            if a[1][2]=="BoolProperty" and a[2][2]=="NameProperty" then mode="bool-name"
+            elseif a[2][2]=="BoolProperty" and a[1][2]=="NameProperty" then mode="name-bool" end
+        end
+        if not mode and get(function()return p.ForcedSprintingDisabled end)==false then mode="flag" end
+    end
+    local ok,result=pcall(function()
+        if mode=="flag" then
+            p.ForcedSprintingDisabled=block
+            return p.ForcedSprintingDisabled==block
+        elseif mode=="bool-name" then return p:SetSprintEnabled(not block,FName("RevivalTrackedRun"))
+        elseif mode=="name-bool" then return p:SetSprintEnabled(FName("RevivalTrackedRun"),not block) end
+        return false
+    end)
+    if ok and result~=false then r.lock=block and mode or nil end
+    r.checked=block or nil
+    log("Tracked sprint native guard="..tostring(r.lock or "none").." requested="..tostring(block))
+end
+function trackedRun.stop()
+    trackedRun.held,trackedRun.body,trackedRun.last,trackedRun.speed=false,nil,nil,nil
+    trackedRun.stride=nil
+    trackedRun.sampleAt,trackedRun.cm,trackedRun.allowedAt=nil,0,nil
+end
+function trackedRun.ledge(p,m,now,falling)
+    local r=trackedRun
+    local old=r.air
+    if old then
+        if old.id~=name(p) or old.component~=name(m) then r.air=nil return end
+        if falling then return end
+        r.air=nil
+        for key,x in pairs(old.saved) do
+            pcall(function()if m[key]==x.set then m[key]=x.before end end)
+        end
+        return
+    end
+    if not falling or not r.held or r.body~=name(p) or not r.speed or not r.last
+        or now<r.last or now-r.last>.085 or p.bManualCrouch or p.bIsCrouched
+        or m.bWantsToCrouch or (p.CrouchAlpha or 0)>.15
+        or get(function()return p:IsDashing()end)==true then return end
+    local v=p:GetVelocity()
+    local speed=math.sqrt(v.X*v.X+v.Y*v.Y)
+    local target=r.speed
+    if speed<80 or speed>=target or (v.Z or 0)>5 then return end
+    local extra=(target-speed)/speed
+    local ok=pcall(function()p:LaunchCharacter({X=v.X*extra,Y=v.Y*extra,Z=0},false,false)end)
+    if not ok then return end
+    r.speed=nil
+    local a={id=name(p),component=name(m),saved={}}
+    r.air=a
+    local function tune(o,k,val)
+        pcall(function()
+            local before=o[k]
+            if type(before)==type(val) and before~=val then
+                o[k]=val
+                a.saved[k]={before=before,set=o[k]}
+            end
+        end)
+    end
+    tuneAir(m,tune)
+    local cap=get(function()return m.MaxWalkSpeed end)
+    if type(cap)=="number" and cap>0 and cap<target then tune(m,"MaxWalkSpeed",target) end
+    log(("Sprint ledge carry %.0f -> %.0f cm/s"):format(speed,target))
+end
+function trackedRun.advance(pc)
+    local r=trackedRun
+    if not r.held then return end
+    local p=pc:K2_GetPawn()
+    if not valid(p) or name(p)~=r.body or dead(p) or not pc:IsLocalController()
+        or name(p:GetController())~=name(pc) or get(function()return p:IsUsingImmersiveSprint()end)==true
+        or get(function()return p.bImmersiveSprinting end)==true then r.stop() return end
+    local now=pc:GetWorld().GameState:GetServerWorldTimeSeconds()
+    -- UE4SS may expose World.DeltaTimeSeconds as a TrivialObject.
+    -- Use one 120 Hz sample on press, then elapsed server time.
+    local dt=r.last and now-r.last or 1/120
+    local m=p.CharacterMovement
+    if m.MovementMode==3 or get(function()return m:IsFalling()end)==true then
+        r.ledge(p,m,now,true)
+        return
+    end
+    r.last,r.speed=now,nil
+    if not teamWeapons.grounded(p) or p.bIsCrouched==true or p.bManualCrouch==true or m.bWantsToCrouch==true
+        or (p.CrouchAlpha or 0)>.15 or get(function()return p:IsManualCrouching()end)==true
+        or get(function()return p:IsDashing()end)==true then return end
+    if p.bSprinting==true then
+        pcall(function()p:EndSprint()end)
+        if p.bSprinting==true then p.bSprinting=false pcall(function()p:OnRep_Sprinting()end) end
+    end
+    if dt<=0 or dt>.075 then return end
+    if get(function()return pc:IsMoveInputIgnored()end)==true then return end
+    -- Do not restart the acceleration curve during a short native lockout.
+    if not r.lock and get(function()return p:CanSprint()end)==false then
+        if not r.allowedAt or now-r.allowedAt>=.35 then
+            if not r.sampleAt or now-r.sampleAt>=1 then log("Tracked sprint waiting for CanSprint") r.sampleAt=now end
+            return
+        end
+    else r.allowedAt=now end
+    local v=p:GetVelocity()
+    local x,y=v.X,v.Y
+    local speed=math.sqrt(x*x+y*y)
+    if speed<80 or speed>700 then return end
+    -- Reach the same speed on the initial click as on a sustained full stick.
+    if r.speedOwner~=r.body then
+        r.speedOwner,r.limit=r.body,640
+        local model=short(r.body):lower()
+        if model:find("guardian_playercharacter",1,true) or model:find("thal_playercharacter",1,true) then
+            -- Highest observed native Guardian sample. Only accept a lower
+            -- curve endpoint in plausible cm/s units, never a normalized ratio.
+            r.limit=610
+            local curve=ref(function()return p.SprintSpeedCurve end) or ref(function()return m.SprintSpeedCurve end)
+            local endpoint=curve and get(function()return curve:GetFloatValue(60)end)
+            if type(endpoint)=="number" and endpoint>=350 and endpoint<610 then r.limit=endpoint end
+            log("Thal sprint curve="..name(curve).." sample60="..tostring(endpoint).." cap="..r.limit)
+        end
+    end
+    local target=math.min(r.limit or 640,speed*3.2)
+    r.speed=math.max(target,speed)
+    local extra=math.min(12,(target-speed)*dt)
+    if extra<=.01 then return end
+    local a=at(p)
+    if not a then return end
+    local hit={}
+    p:K2_AddActorWorldOffset({X=x/speed*extra,Y=y/speed*extra,Z=0},true,hit,false)
+    local b=at(p)
+    if not b then return end
+    local gain=math.max(0,((b.X-a.X)*x+(b.Y-a.Y)*y)/speed)
+    if gain>=extra*.5 then
+        r.stride=(r.stride or 95)+speed*dt+gain
+        if r.stride>=165 then
+            r.stride=r.stride-165
+            pcall(r.footstep,p,now)
+        end
+    end
+    r.cm=(r.cm or 0)+gain
+    if gain<extra*.5 then r.speed=speed end
+    if not r.sampleAt or now-r.sampleAt>=.6 then
+        log(("Tracked sprint walk=%.0f target=%.0f addedCm=%.1f"):format(speed,target,r.cm))
+        r.cm,r.sampleAt=0,now
+    end
+end
+function trackedRun.step(pc)
+    local ok,err=pcall(trackedRun.advance,pc)
+    if ok then return end
+    local r=trackedRun
+    local p=ref(function()return pc:K2_GetPawn()end)
+    if p and name(p)==r.body then
+        r.failed=r.body
+        if r.lock then pcall(r.native,p,false) end
+    end
+    r.stop()
+    log("Tracked sprint fallback "..tostring(err):sub(1,150))
+end
 local stickJump=(function()
     local rise
     local probe,body,armed,readyAt,previous,reported=nil,nil,false,0,nil,false
     local flight
+    local function stopSprint(p)
+        if get(function()return p.bSprinting end)==true or get(function()return p:IsSprinting()end)==true then
+            pcall(function()p:EndSprint()end)
+            if get(function()return p.bSprinting end)==true then
+                p.bSprinting=false
+                pcall(function()p:OnRep_Sprinting()end)
+            end
+        end
+    end
+    local airBody,airStart,jumped
+    local function blockSprint(pc,p)
+        local m=get(function()return p.CharacterMovement end) or ref(function()return p:GetMovementComponent()end)
+        local now=get(function()return pc:GetWorld().GameState:GetServerWorldTimeSeconds()end)
+        if not m or type(now)~="number" then return false end
+        if airBody~=name(p) or (airStart and now<airStart) then
+            airBody,airStart,jumped=name(p),nil,nil
+        end
+        local falling=get(function()return m:IsFalling()end)==true or get(function()return m.MovementMode end)==3
+        if falling then
+            airStart=airStart or now
+            if jumped then jumped="air" end
+        elseif jumped~="pending" or now-airStart>.18 then
+            airStart,jumped=nil,nil
+            return false
+        end
+        if jumped or now-airStart>=.15-1e-6 then
+            stopSprint(p)
+            return true
+        end
+        return false
+    end
     local function movement(p)
         return ref(function()return p.CharacterMovement end) or ref(function()return p:GetMovementComponent()end)
     end
@@ -3649,7 +6391,7 @@ local stickJump=(function()
         if not onset and now<bank.nextWatch then return end
         bank.nextWatch=now+(crouching and .07 or .35)
         local kind=crouching and "Takeoff" or "Landing"
-        if bank[kind.."Rank"]==10 or (down and not crouching) then return end
+        if (bank[kind.."Rank"] or 0)>=10 or (down and not crouching) then return end
         if not crouching then
             local v=get(function()return p:GetVelocity()end)
             if not v or math.abs(v.Z)>30 or v.X*v.X+v.Y*v.Y<80^2 or v.X*v.X+v.Y*v.Y>445^2 then return end
@@ -3698,6 +6440,9 @@ local stickJump=(function()
         end
         for _,notify in ipairs(list("AnimNotify_Footstep")) do
             local id=name(notify)
+            if belongs(id) and (id:lower():find("sprint") or id:lower():find("run")) then
+                remember("Sprint",get(function()return notify.FootStepCue end),9)
+            end
             if belongs(id) and id:lower():find("walk") and not id:lower():find("crouch") then
                 remember("Landing",get(function()return notify.FootStepCue end),8)
             end
@@ -3715,6 +6460,10 @@ local stickJump=(function()
                     end
                 end
                 if belongs(id) then
+                    local base=id:lower():match("%.([^%.]+)$") or ""
+                    if class=="SoundCue" and base:find("footstep") and not (base:find("loop") or base:find("jump") or base:find("land") or base:find("crouch") or base:find("slide")) then
+                        remember("Sprint",asset,(base:find("sprint") or base:find("run")) and 10 or 5)
+                    end
                     local k=kindOf(id)
                     if k then
                         local rank=class=="SoundCue" and 4 or 1
@@ -3747,12 +6496,18 @@ local stickJump=(function()
                 log("Jump audio ClientPlaySound "..signature.." compatible="..tostring(bank.safe))
             end
             if bank.safe then
+                if kind=="Sprint" then
+                    pc:ClientPlaySound(obj,.85,1)
+                    if not bank.running then log("Sprint footstep "..name(obj)) bank.running=true end
+                    return
+                end
                 pc:ClientPlaySound(obj,1,1)
                 log("Jump audio played "..kind.." "..name(obj))
             end
         end)
         if not ok then bank.safe=false log("Jump audio error "..tostring(err):sub(-200)) end
     end
+    trackedRun.footstep=function(p,now) sound(p,"Sprint",now) end
     local function finish(p,why)
         local j=flight
         if not j then return end
@@ -3795,12 +6550,32 @@ local stickJump=(function()
                 end)
             end
         end
-        -- Let the engine integrate steering every physics frame. Do not override
-        -- collision responses, tracked poses, camera rotation or horizontal speed.
+        -- Keep steering and collision under native physics after takeoff.
         tuneAir(m,tune)
         tune(p,"bEnableCrouchTracking",false)
-        local z=360*math.sqrt(1.5)
-        p:LaunchCharacter({X=0,Y=0,Z=z},false,true)
+        local z=teamWeapons.jumpSpeed(m)
+        -- Ground sprint contributes swept distance outside CharacterMovement.
+        -- Add only the missing horizontal velocity once, never on later ticks.
+        local dx,dy,carry=0,0,0
+        if trackedRun.held and trackedRun.body==j.id and trackedRun.speed and trackedRun.last
+            and now>=trackedRun.last and now-trackedRun.last<=.075 then
+            local v=get(function()return p:GetVelocity()end)
+            if v then
+                local speed=math.sqrt(v.X*v.X+v.Y*v.Y)
+                local target=math.min(640,trackedRun.speed)
+                if speed>=80 and speed<target then
+                    carry=target-speed
+                    dx,dy=v.X*carry/speed,v.Y*carry/speed
+                    local cap=get(function()return m.MaxWalkSpeed end)
+                    if type(cap)=="number" and cap>0 and cap<target then tune(m,"MaxWalkSpeed",target) end
+                end
+            end
+        end
+        stopSprint(p)
+        p:LaunchCharacter({X=dx,Y=dy,Z=z},false,true)
+        trackedRun.stop()
+        log(("Jump sprint carry addedXY=%.1f cm/s"):format(carry))
+        airBody,airStart,jumped=name(p),now,"pending"
         sound(p,"Takeoff",now)
         log("Jump right stick launch Z="..math.floor(z+.5).." airControl="..val(function()return m.AirControl end).." pitch="..val(function()return pc.PlayerCameraManager:GetCameraRotation().Pitch end).." trackingGuard="..tostring(j.saved.bEnableCrouchTracking~=nil))
     end
@@ -3870,7 +6645,7 @@ local stickJump=(function()
         local now=pc:GetWorld().GameState:GetServerWorldTimeSeconds()
         if name(p)~=body or (previous and (now<previous or now-previous>.3)) then reset(p) body=name(p) end
         previous=now
-        if not flight then pcall(observe,p,now) end
+        if not flight and not cameraFX.sliding then pcall(observe,p,now) end
         if flight then
             local m=movement(p)
             local pos=at(p)
@@ -3901,7 +6676,7 @@ local stickJump=(function()
         readyAt=now+.45
         launch(pc,p,m,now)
     end
-    return {reset=reset,sample=function(pc)
+    return {blockSprint=blockSprint,reset=function(...) airBody,airStart,jumped=nil,nil,nil return reset(...) end,sample=function(pc)
         local ok,err=pcall(sample,pc)
         if not ok then reset(get(function()return pc:K2_GetPawn()end)) if not reported then reported=true log("Jump error "..tostring(err):sub(1,140)) end end
     end}
@@ -3971,7 +6746,7 @@ local crouchSlide=(function()
                 end
             end)
         end)
-        log(("Slide ledge remaining=%.3f airControl=%s"):format(.72-age,val(function()return m.AirControl end)))
+        log(("Slide ledge remaining=%.3f airControl=%s"):format(1.0-age,val(function()return m.AirControl end)))
     end
     local function reset()
         endAir()
@@ -4004,7 +6779,7 @@ local crouchSlide=(function()
             if not falling then endAir(m) slide=nil return end
             if not slide then return end
             if not air then
-                if now-slide.prev>.12 or now-slide.start>=.72 or p:GetVelocity().Z>30 then slide=nil return end
+                if now-slide.prev>.12 or now-slide.start>=1.0 or p:GetVelocity().Z>30 then slide=nil return end
                 beginAir(m,now-slide.start)
             end
         end
@@ -4016,7 +6791,10 @@ local crouchSlide=(function()
         local speed=math.sqrt(x*x+y*y)
         if grounded and not low and a<.23 then
             armed,slide=true,nil
-            if speed>=250 and (get(function()return p.bSprinting end)==true or get(function()return p:IsSprinting()end)==true) then
+            local boost=trackedRun.body==id and trackedRun.speed
+            if speed>=100 and boost then
+                run={t=now,x=x/speed,y=y/speed,speed=boost}
+            elseif speed>=250 and (get(function()return p.bSprinting end)==true or get(function()return p:IsSprinting()end)==true) then
                 run={t=now,x=x/speed,y=y/speed,speed=speed}
             end
             return
@@ -4041,7 +6819,7 @@ local crouchSlide=(function()
         local age=now-slide.start
         local along=x*slide.x+y*slide.y
         local dt=now-slide.prev
-        if age>=0.72 or dt>.12 or along < -50 or (speed>200 and along<speed*.3) then
+        if age>=1.0 or dt>.12 or along < -50 or (speed>200 and along<speed*.3) then
             log(("Slide stop addedCm=%.1f steps=%d peakCm=%.2f"):format(slide.extra,slide.steps,slide.peak))
             slide=nil return
         end
@@ -4061,9 +6839,9 @@ local crouchSlide=(function()
             return u*u*(3-2*u)
         end
         local burst=ease(sec/.035)*(1-ease((sec-.115)/.105))
-        local coast=ease((sec-.16)/.56)
-        local target=math.min(900+1200*burst,slide.speed*(1+2.00*burst)*(1-.76*coast))
-        local cap=8+34*burst
+        local coast=ease((sec-.16)/.84)
+        local target=math.min(900+1900*burst,slide.speed*(1+3.00*burst)*(1-.76*coast))
+        local cap=8+48*burst
         local extra=math.min(cap,target*math.min(dt,.02)-math.max(0,moved))
         slide.prev,slide.pos=now,pos
         if extra<.08 then return end
@@ -4171,6 +6949,55 @@ local crouchSlide=(function()
     end
     return api
 end)()
+-- Standard sprint only. Leave pawn movement, weapon state and tracking data native.
+local sprintArms=(function()
+    local fields={"SprintArmsBlend","SprintLeftArmBlend","SprintRightArmBlend","bStandardSprinting","bSprinting"}
+    local reported={}
+    local api={active=false}
+    local function clearBlend(anim,key)
+        local value=anim[key]
+        if type(value)=="number" then
+            if value~=0 then anim[key]=0 end
+        elseif type(value)=="boolean" then
+            if value then anim[key]=false end
+        else return false end
+        return true
+    end
+    function api.sample(pc)
+        api.active=false
+        if not valid(pc) or not pc:IsLocalController() or name(pc):find("Bot",1,true) then return end
+        local p=ref(function()return pc:K2_GetPawn()end)
+        if not p or dead(p) or spectator(name(p)) or name(p:GetController())~=name(pc) then return end
+        if get(function()return p:IsUsingImmersiveSprint()end)==true or
+            get(function()return p.bImmersiveSprinting end)==true then return end
+        local standard=get(function()return p:IsStandardSprinting()end)
+        if standard~=true and not (standard==nil and get(function()return p.bSprinting end)==true
+            and (get(function()return p:IsUsingImmersiveSprint()end)==false or get(function()return p.bImmersiveSprinting end)==false)) then return end
+        local anim=ref(function()return p.MeshFirstPerson:GetAnimInstance()end)
+        local id=short(name(p))
+        if not anim then
+            if not reported[id] then log("Sprint arms no first-person animation "..id) reported[id]=true end
+            return
+        end
+        local n=0
+        for _,key in ipairs(fields) do
+            local ok,found=pcall(clearBlend,anim,key)
+            if ok and found then n=n+1 end
+        end
+        -- EHandBlendMode Full=0, Sprint=1. Preserve Bypass and other modes.
+        if get(function()return anim.HandBlendMode end)==1 then
+            if pcall(function()anim.HandBlendMode=0 end) then n=n+1 end
+        end
+        api.active=n>0
+        local class=short(name(anim))
+        if not reported[class] then
+            log("Sprint arms "..id.." anim="..class.." controls="..n)
+            reported[class]=true
+        end
+    end
+    return api
+end)()
+
 local holdSprint=(function()
     local enabled=true
     local side="Left"
@@ -4212,8 +7039,99 @@ local holdSprint=(function()
         end
         return state
     end
+    local resume=false
+    -- Independent of vest connectivity. Keep only values, never weapon references.
+    local fireLock,releaseSamples,shots=false,0,{}
+    local function firing(p)
+        local live=get(function()return p:IsFiringAWeapon()end)==true
+        for _,slot in ipairs({1,4}) do
+            local g=get(function()return p:GetWeaponInAttachSlot(slot)end)
+            if weaponObject(g) and get(function()return g:GetHolstered()end)~=true then
+                local id=name(g)
+                local prev=shots[slot]
+                local clip,count,active=reading(g,shots,id)
+                local tr=get(function()return g.PrimaryTrigger end)
+                if active or (valid(tr) and (get(function()return tr.bSimulatingWeaponFire end)==true
+                    or get(function()return tr.bTriggerDown end)==true)) or
+                    (prev and prev.id==id and ((clip and prev.clip and clip<prev.clip) or
+                    (count and prev.count and count>prev.count))) then live=true end
+                shots[slot]={id=id,clip=clip,count=count}
+            else shots[slot]=nil end
+        end
+        return live
+    end
+    local crouched,upSamples=false,0
     local gaps,eligible,stable,assisted=0,0,0,false
+    local function armored(p)
+        local active=get(function()return p:IsInArmor()end)
+        if type(active)=="boolean" then return active end
+        if get(function()return p.bIsArmorActive end)==true or get(function()return p.bInArmor end)==true then return true end
+        local state=get(function()return p:GetArmorState()end) or get(function()return p.ArmorState end)
+        if state==1 or tostring(state)=="EArmorFormState::Active" then return true end
+        if name(p):lower():find("bosun") then
+            return get(function()return p.Mesh:GetAnimInstance().bInArmor end)==true
+        end
+        return false
+    end
+    local pendingCloak,lastPhase
+    local function sprintBlock(p)
+        local id=short(name(p)):lower()
+        local bosun=id:find("bosun_playercharacter",1,true)
+        local hunter=id:find("hunter_playercharacter",1,true) or id:find("evander_playercharacter",1,true)
+        local guardian=id:find("guardian_playercharacter",1,true) or id:find("thal_playercharacter",1,true)
+        if armored(p) then return "Bosun armor" end
+        if not (bosun or guardian or hunter) then return end
+        local skill=ref(function()return p.QuickSkill end)
+        local active=get(function()return p:IsQuickSkillActive(false)end)==true
+            or (skill and get(function()return skill:IsSkillActive(false)end)==true)
+        if bosun then
+            if active or (skill and (get(function()return skill:IsInArmor()end)==true
+                or get(function()return skill.ArmorState end)==1)) then return "Bosun armor" end
+            return
+        end
+        if hunter then
+            -- The game owns FullCloakDurationBase and its modifiers.
+            local cloaked=active or get(function()return p:GetIsCloaked()end)==true
+                or get(function()return p:IsCloaked()end)==true
+                or (skill and get(function()return skill.bCloakIsActive end)==true)
+            local full
+            if cloaked then
+                full=get(function()return skill:GetIsFullCloaked()end)
+                if type(full)~="boolean" then full=get(function()return skill.bIsFullCloak end) end
+                if type(full)~="boolean" then full=get(function()return p:GetIsFullCloaked()end) end
+                if type(full)~="boolean" then full=get(function()return p.bIsFullCloak end) end
+                if type(full)~="boolean" then full=get(function()return p:CanSprintInterruptQuickSkill()end)==false end
+            end
+            local phase=not cloaked and "off" or full and "full" or "late"
+            if phase~=lastPhase then log("Evander cloak "..phase.." skill="..name(skill)) lastPhase=phase end
+            if phase=="late" then return "Evander late cloak",skill end
+            return
+        end
+        local actor=skill and ref(function()return skill.SpawnedShieldActor end)
+        local enabled=actor and get(function()return actor:IsShieldEnabled()end)
+        if enabled==nil and skill then enabled=get(function()return skill:IsShieldEnabled()end) end
+        if enabled==nil then enabled=active end
+        if enabled==true then return "Thal gun shield" end
+    end
+    local function cancelSprint(p,reason)
+        if not fireLock then log(reason and ("Sprint blocked by "..reason) or "Sprint cancelled by weapon fire") end
+        pendingCloak=nil
+        fireLock,releaseSamples=true,0
+        holding,resume,crouched,upSamples=false,false,false,0
+        gaps,eligible,stable,assisted=0,0,0,false
+        rearm,known=0,false
+        trackedRun.stop()
+        if get(function()return p.bSprinting end)==true then
+            pcall(function()p:EndSprint()end)
+            if p.bSprinting==true then p.bSprinting=false pcall(function()p:OnRep_Sprinting()end) end
+        end
+    end
     local function reset()
+        crouched,upSamples=false,0
+        pendingCloak,lastPhase=nil,nil
+        fireLock,releaseSamples,shots=false,0,{}
+        trackedRun.stop()
+        resume=false
         gaps,eligible,stable,assisted=0,0,0,false
         holding,body,activeKey,known,rearm=false,nil,nil,nil,0
         physical,usedVR=false,false
@@ -4297,20 +7215,30 @@ local holdSprint=(function()
                 end)
                 return found
             end
-            if has(click) then
-                local added=not has("SprintHold")
-                if added then settings:AddActionMapping(binding("SprintHold",valve),true) end
-                if has("SprintHold") then
-                    restoreIndex=function()
-                        if not has(click) then settings:AddActionMapping(binding(click,valve),true) end
-                        if not has(click) then error("click restore failed") end
-                        if added and has("SprintHold") then settings:RemoveActionMapping(binding("SprintHold",valve),true) end
+            -- The bridge reads SteamVR independently. Keep the click on a
+            -- private action so neither native sprint handler receives it.
+            local private="RevivalTrackedRun"
+            local saved={}
+            for _,action in ipairs({click,"SprintHold","Sprint","SprintToggle","ToggleSprint"}) do
+                if has(action) then saved[#saved+1]=action end
+            end
+            if #saved>0 then
+                local added=not has(private)
+                if added then settings:AddActionMapping(binding(private,valve),true) end
+                if not has(private) then return end
+                restoreIndex=function()
+                    for _,action in ipairs(saved) do
+                        if not has(action) then settings:AddActionMapping(binding(action,valve),true) end
+                        if not has(action) then error("click restore failed") end
                     end
-                    settings:RemoveActionMapping(binding(click,valve),true)
-                    if has(click) then restoreIndex() restoreIndex=nil end
+                    if added and has(private) then settings:RemoveActionMapping(binding(private,valve),true) end
+                end
+                for _,action in ipairs(saved) do
+                    settings:RemoveActionMapping(binding(action,valve),true)
+                    if has(action) then restoreIndex() restoreIndex=nil return end
                 end
             end
-            log("Hold sprint Index native hold="..tostring(has("SprintHold")).." click="..tostring(has(click)))
+            log("Hold sprint Index private="..tostring(has(private)).." native hold="..tostring(has("SprintHold")).." click="..tostring(has(click)))
             prepared=true
             return
         end
@@ -4332,14 +7260,17 @@ local holdSprint=(function()
         end
         prepared=true
     end
-    local function sample(pc)
+    local function sample(pc,pressed)
         if not enabled or not valid(pc) or get(function()return pc:IsLocalController()end)~=true
             or short(name(pc)):find("BotPlayerController",1,true) then reset() return end
         local p=ref(function()return pc:K2_GetPawn()end)
+        if p and dead(p) and trackedRun.owner==name(p) then trackedRun.native(p,false) end
         if not p or dead(p) or name(get(function()return p:GetController()end))~=name(pc)
             or spectator(name(p)) then reset() return end
+        local airBlocked=stickJump.blockSprint(pc,p)
         if get(function()return p:IsUsingImmersiveSprint()end)==true or
             get(function()return p.bImmersiveSprinting end)==true then
+            trackedRun.native(p,false)
             if restoreIndex then
                 if pcall(restoreIndex) then restoreIndex=nil prepared=false attempts=0
                 else log("Hold sprint click restore failed") end
@@ -4348,11 +7279,14 @@ local holdSprint=(function()
             reset() body=name(p) return
         end
         if name(p)~=body then reset() body=name(p) end
-        local vr=direct()
+        local vr=pressed or direct()
         if not prepared and attempts<3 then
             local ok,err=pcall(prepare,probe and true or false)
             if not ok then log("Hold sprint setup "..tostring(err):sub(1,120)) end
         end
+        if probe and vr and vr~="offline" and get(function()return p.CharacterMovement end) then
+            trackedRun.native(p,true)
+        elseif trackedRun.lock then trackedRun.native(p,false) end
         local down,readable
         local function read(key,id)
             local v=get(function()return pc:IsInputKeyDown(key)end)
@@ -4393,12 +7327,77 @@ local holdSprint=(function()
             announced=true
             log("Hold sprint ready "..short(body).." keys="..#keys.." readable="..tostring(readable==true))
         end
+        if trackedRun.air then
+            local m=p.CharacterMovement
+            if m and m.MovementMode~=3 and get(function()return m:IsFalling()end)~=true then
+                trackedRun.ledge(p,m,0,false)
+            end
+        end
+        local shooting=firing(p)
+        local reason,cloak=sprintBlock(p)
+        if not down or reason~="Evander late cloak" then pendingCloak=nil end
+        if reason=="Evander late cloak" and down and not shooting and not holding and not fireLock then
+            -- A sustained click at expiry must not break cloak. A new click
+            -- requests deactivation once and waits for native confirmation.
+            if not pendingCloak then
+                pendingCloak=true
+                local ok=cloak and pcall(function()cloak:DeactivateSkill()end)
+                if not ok and get(function()return p:IsQuickSkillActive(false)end)==true then
+                    pcall(function()p:QuickSkillPressed() p:QuickSkillReleased()end)
+                end
+                log("Evander sprint requested cloak release")
+            end
+            reason=sprintBlock(p)
+            if reason then return end
+            pendingCloak=nil
+        end
+        if (shooting or reason) and (down or holding or trackedRun.held or p.bSprinting==true) then
+            cancelSprint(p,reason)
+            return
+        end
+        if fireLock then
+            if down then releaseSamples=0 return end
+            if vr=="stick-up" or vr=="action-up" or (not usedVR and readable) then
+                releaseSamples=releaseSamples+1
+                if not usedVR or releaseSamples>=3 then fireLock=false end
+            end
+            return
+        end
         local active=get(function()return p.bSprinting end)
+        local m=get(function()return p.CharacterMovement end)
+        local falling=airBlocked or (m and (get(function()return m:IsFalling()end)==true or get(function()return m.MovementMode end)==3))
+        local low=get(function()return p.bManualCrouch end)==true or get(function()return p.bIsCrouched end)==true
+            or get(function()return p:IsManualCrouching()end)==true or get(function()return m.bWantsToCrouch end)==true
+            or (get(function()return p.CrouchAlpha end) or 0)>=.52
+        -- Detect a new click separately from the longer sprint-release filter.
+        crouched=low and not falling
+        if not crouched then upSamples=0
+        elseif down then
+            if not holding or upSamples>=3 or gaps>=2 then
+                pcall(function()p:SetManualCrouching(false)end)
+                pcall(function()p:UnCrouch(false)end)
+                log("Sprint click requested stand")
+            end
+            upSamples=0
+        elseif vr=="stick-up" or vr=="action-up" then
+            upSamples=math.min(3,upSamples+1)
+        end
+        if m and (trackedRun.air or (falling and not low and trackedRun.held)) then
+            local clock=get(function()return pc:GetWorld().GameState:GetServerWorldTimeSeconds()end)
+            if type(clock)=="number" then trackedRun.ledge(p,m,clock,falling) end
+        end
+        if falling or low then trackedRun.stop() end
+        if down and (falling or low) then
+            holding,activeKey,known,resume=true,down,active,true
+            gaps,eligible,stable,assisted=0,0,0,false
+            return
+        end
         -- Ignore transient up samples only on a connected SteamVR hold.
         if holding and usedVR and not down then
             gaps=gaps+1
             if gaps<4 then return end
         end
+        if not down then trackedRun.stop() end
         if gaps>0 and down then
             log("Hold sprint filtered up samples="..gaps)
             if usedVR then eligible=0 end
@@ -4414,8 +7413,26 @@ local holdSprint=(function()
                 end)
                 log("Hold sprint sample="..frames.." flag="..tostring(active).." standard="..val(function()return p:IsStandardSprinting()end).." allowed="..val(function()return p:CanSprint()end).." cm/s="..tostring(speed))
             end
-            if probe then
-                -- Start exclusively through native input. Only guard release.
+            if trackedRun.failed~=body and m and get(function()return pc:GetWorld().GameState:GetServerWorldTimeSeconds()end)
+                and get(function()return p:GetVelocity()end) and get(function()return p.K2_AddActorWorldOffset end) then
+                holding,activeKey,rearm,known,resume=true,down,0,active,false
+                trackedRun.body,trackedRun.held=body,true
+                trackedRun.step(pc)
+                if trackedRun.failed~=body then return end
+            end
+            if resume then
+                holding,activeKey,rearm=true,down,0
+                if active==true then resume=false
+                elseif active==false and get(function()return p:CanSprint()end)==true then
+                    p.bSprinting=true
+                    pcall(function()p:OnRep_Sprinting()end)
+                    resume,assisted,known=false,true,true
+                    log("Hold sprint resumed "..down)
+                end
+                return
+            end
+            if probe and trackedRun.failed~=body then
+                -- Normal starts remain native when the bridge is present.
                 holding,activeKey,rearm,known=true,down,0,active
                 return
             end
@@ -4441,6 +7458,7 @@ local holdSprint=(function()
                 end
             end
         elseif holding or (rearm>0 and active==true) then
+            resume=false
             eligible,stable,assisted=0,0,false
             if holding then rearm=4 else rearm=0 end
             holding=false
@@ -4456,7 +7474,35 @@ local holdSprint=(function()
         end
         known=active
     end
-    return {sample=sample,reset=reset,active=function()return holding end}
+    local function quickPress(pc)
+        if trackedRun.held then
+            local p=ref(function()return pc:K2_GetPawn()end)
+            if p and name(p)==body then
+                local reason=sprintBlock(p)
+                if reason or firing(p) then cancelSprint(p,reason) return end
+            end
+            trackedRun.step(pc)
+            return
+        end
+        if not body or not probe or (holding and not crouched) then return end
+        local state=direct()
+        if fireLock then
+            if state=="stick-up" or state=="action-up" then
+                releaseSamples=releaseSamples+1
+                if releaseSamples>=3 then fireLock=false end
+            else releaseSamples=0 end
+            return
+        end
+        if holding and crouched then
+            if state=="stick-up" or state=="action-up" then
+                upSamples=math.min(3,upSamples+1)
+                return
+            end
+            if upSamples<3 then upSamples=0 return end
+        end
+        if state=="stick" or state=="action" then sample(pc,state) end
+    end
+    return {quickPress=quickPress,sample=sample,reset=reset,active=function()return holding end}
 end)()
 local sprintWorld
 -- TrackedCharacter caches BaseCrouchHeight - BaseCrouchExtensionHeight
@@ -4493,6 +7539,266 @@ local floorFade=(function()
     end
 end)()
 
+tri.ffaTitle="Free-For-All"
+tri.ffaDesc="Solo Deathmatch. Everyone is an opponent. VOD and Chi are unavailable."
+function tri.blocked(id)
+    return id=="Bones" or id=="Chi" or id=="VOD" or id=="Profession8"
+end
+function tri.draft(s,w,pc,t)
+    if t<(s.draftAt or 0) then return end
+    s.draftAt=t+.5
+    s.kits=s.kits or catalog()
+    s.botPicks=s.botPicks or {}
+    local pool={}
+    for _,id in ipairs(classes) do
+        if not tri.blocked(id) and s.kits[id] then pool[#pool+1]=id end
+    end
+    if #pool==0 then s.kits=nil s.draftAt=t+2 return end
+    for _,ps in ipairs(list("PlayerState")) do
+        if same(ps,w) then
+            local old=nextPick(ps)
+            local human=name(ps)==name(pc.PlayerState)
+            if tri.blocked(old) or (not human and old=="Vampire") then
+                local id=pool[draw(#pool)]
+                local ok=assignBot(s,{ps=ps,pick=old,key=name(ps),team=ps:GetTeam()},id)
+                log("FFA replacement "..old.." -> "..id.." accepted="..tostring(ok))
+            end
+        end
+    end
+end
+-- Distances in cm. Treat vertically stacked positions conservatively.
+function tri.clearance(q,occupied)
+    local d=math.huge
+    for _,p in ipairs(occupied) do d=math.min(d,dist2(p,q)) end
+    return d
+end
+function tri.best(points,occupied)
+    local best,score=nil,-1
+    for _,q in ipairs(points) do
+        local d=tri.clearance(q,occupied)
+        if d>score then best,score=q,d end
+    end
+    return best,score
+end
+function tri.seed(s,w,gs)
+    if s.seeded then return end
+    s.points=s.points or {}
+    s.anchor=s.anchor or position(w)
+    if not s.anchor then return end
+    for i=1,6 do
+        local p=randomPoint(w,s.anchor,12500,false)
+        if p and tri.clearance(p,s.points)>300^2 then table.insert(s.points,p) end
+    end
+    if #s.points<48 then return end
+    s.seeded=true
+    local cls=StaticFindObject("/Script/Firestorm.FirestormPlayerStart")
+    if not valid(cls) then return end
+    local used={}
+    for k=0,11 do
+        local q,d=tri.best(s.points,used)
+        if not q or d<500^2 then break end
+        local yaw=math.deg(math.atan(s.anchor.Y-q.Y,s.anchor.X-q.X))
+        local a=w:SpawnActor(cls,q,{Pitch=0,Yaw=yaw,Roll=0})
+        if valid(a) then
+            a.bAllowAnyTeam=true
+            a.bSpecialCasePlayerStart=false
+            if type(a.Team)=="number" then
+                a.Team=k
+                local pool=poolFor(gs,k)
+                if pool and type(a.Pool)=="number" then a.Pool=pool end
+                if a.Team==k then a.bAllowAnyTeam=false end
+            end
+            used[#used+1]=q
+        end
+    end
+    log("FFA distributed starts="..#used)
+end
+function tri.space(s,w)
+    local rows,seen={},{}
+    for _,ps in ipairs(list("PlayerState")) do
+        if same(ps,w) then
+            local pawn=get(function()return ps:GetOwner():K2_GetPawn()end)
+            local p=valid(pawn) and not spectator(name(pawn)) and not dead(pawn) and at(pawn)
+            if p then
+                local id=name(pawn)
+                seen[id]=true
+                rows[#rows+1]={pawn=pawn,pos=p,fresh=not (s.spawnSeen or {})[id]}
+            end
+        end
+    end
+    s.spawnSeen=seen
+    for _,r in ipairs(rows) do
+        if r.fresh then
+            local occupied={}
+            for _,v in ipairs(rows) do if v~=r then occupied[#occupied+1]=v.pos end end
+            local before=tri.clearance(r.pos,occupied)
+            if before<1200^2 then
+                local opts={}
+                for i=1,16 do
+                    local q=randomPoint(w,r.pos,10000,false)
+                    if q then opts[#opts+1]=q end
+                end
+                for i=1,3 do
+                    local best,d=tri.best(opts,occupied)
+                    if not best or d<=before then break end
+                    if get(function()return r.pawn:K2_TeleportTo(best,r.pawn:K2_GetActorRotation())end)==true then
+                        r.pos=at(r.pawn) or best
+                        break
+                    end
+                    for j,q in ipairs(opts) do if q==best then table.remove(opts,j) break end end
+                end
+                log("FFA spawn nearest cm "..math.floor(math.sqrt(before)).." -> "..math.floor(math.sqrt(tri.clearance(r.pos,occupied))))
+            end
+        end
+    end
+end
+
+function tri.combat(s,w,pc,t)
+    if t<(s.nextCombat or 0) then return end
+    s.nextCombat=t+.65
+    local live={}
+    for _,ps in ipairs(list("PlayerState")) do
+        if same(ps,w) then
+            local c=ref(function()return ps:GetOwner()end)
+            local human=name(ps)==name(pc.PlayerState)
+            if c and same(c,w) and (human or name(c):find("BotAIController",1,true)) and name(c.PlayerState)==name(ps) then
+                local r=inspect(s,c,ps,human,t)
+                if r.live and r.pos and tri.palette[r.team] then live[#live+1]=r end
+            end
+        end
+    end
+    if s.ffa and s.active and t-s.active>=3 then
+        local ok,err=pcall(teamWeapons.duels,s,live,t)
+        if not ok and not s.duelError then s.duelError=true log("FFA strafe scan "..tostring(err):sub(-120)) end
+    end
+    pcall(smoke.combat,s,w,t,live)
+    if not s.ffa and t>=(s.dronePoll or 0) then
+        s.dronePoll=t+1.9
+        local ok,err=pcall(teamWeapons.watchDrone,s,w,live,t)
+        if not ok and not s.droneError then s.droneError=true log("Uplink pickup check "..tostring(err)) end
+    end
+    if not s.center and #live>=6 then
+        local x,y=0,0
+        for _,r in ipairs(live) do x=x+r.pos.X y=y+r.pos.Y end
+        s.center={X=x/#live,Y=y/#live}
+    end
+    for _,r in ipairs(live) do
+        local h=r.h
+        if not r.human then
+            local started,dashing=pcall(teamWeapons.tryDash,s,r,live,t)
+            if not started and not s.dashError then s.dashError=true log("AI dash error "..tostring(dashing)) end
+            local moved,moveErr=pcall(teamWeapons.evade,s,r,live,t)
+            if not moved and not s.evadeError then s.evadeError=true log("AI evasion error "..tostring(moveErr):sub(1,140)) end
+            if h.stable==1 or h.spawnBody~=h.body then
+                h.spawnBody,h.startPos,h.checkAt,h.leftSpawn,h.chase,h.routeStart=h.body,r.pos,t+5,false,nil,nil
+                log(string.format("FFA spawn %s %s %.0f %.0f %.0f",tri.palette[r.team][1],r.id,r.pos.X,r.pos.Y,r.pos.Z))
+            end
+            if not h.leftSpawn and dist2(r.pos,h.startPos)>350^2 then
+                h.leftSpawn=true
+                log("FFA departed "..tri.palette[r.team][1].." "..r.id)
+            end
+            local vod=h.body:find("Profession8_PlayerCharacter",1,true) or h.body:find("VOD_PlayerCharacter",1,true)
+            if vod then
+                local ok,err=pcall(teamWeapons.plan,s,r,live,t)
+                if not ok and not h.planError then h.planError=true log("FFA VOD "..tostring(err)) end
+            end
+            if not h.leftSpawn and t>=h.checkAt and not (s.weaponJobs and s.weaponJobs[name(r.ps)])
+                and get(function()return r.ps.bDoingObjective end)~=true then
+                h.checkAt=t+4
+                local best,near=nil,math.huge
+                for _,v in ipairs(live) do
+                    if tri.foe(r.team,v.team) then
+                        local d=dist2(r.pos,v.pos)
+                        if d<near then best,near=v,d end
+                    end
+                end
+                if best and near>800^2 then
+                    h.tries=(h.tries or 0)+1
+                    local sent=h.tries%2==1 and pcall(function()
+                        StaticFindObject("/Script/AIModule.Default__AIBlueprintHelperLibrary"):SimpleMoveToActor(r.c,best.c:K2_GetPawn())
+                    end)
+                    if not sent then pcall(advance,r,w,s,t) end
+                    log("FFA spawn retry "..tri.palette[r.team][1].." "..r.id.." "..h.tries)
+                end
+            end
+        end
+    end
+end
+
+-- Only mutate a live world's effects manager. Never retain a UObject across travel.
+local bulletMarks=(function()
+    local function matches(path)
+        local n=path:lower():gsub("[^%w]","")
+        for _,term in ipairs({"blood","footstep","footprint","splat","scorch","explosion","melee","slam","spray","grenade"}) do
+            if n:find(term,1,true) then return false end
+        end
+        for _,term in ipairs({"bullet","gunshot","gunhit","weaponimpact","projectilehit","projectileimpact","shotmark","shotimpact","impacthole","decalimpact","impactdecal"}) do
+            if n:find(term,1,true) then return true end
+        end
+        return false
+    end
+    local function update(state,w,gs,gm,t)
+        if state.markNext and t<state.markNext then return end
+        state.markNext=t+3
+        local mgr=ref(function()return gs.EffectsManager end) or ref(function()return gm.EffectsManager end)
+        if not mgr or not same(mgr,w) then
+            mgr=nil
+            for _,candidate in ipairs(list("EffectsManager")) do
+                if same(candidate,w) then mgr=candidate break end
+            end
+        end
+        if not mgr then
+            if not state.markMissing then log("Bullet holes waiting for EffectsManager") state.markMissing=true end
+            return
+        end
+        local key=name(mgr)
+        local report=state.markReport~=key
+        local changed=0
+        mgr.DecalTypes:ForEach(function(index,entry)
+            local row=entry:get()
+            local keep,first=false,nil
+            row.DecalMaterials:ForEach(function(_,item)
+                local mat=item:get()
+                local id=name(mat)
+                first=first or id
+                local path=id:match("^%S+ (/.+)$")
+                local n=id:lower():gsub("[^%w]","")
+                if n:find("footstep") or n:find("footprint") or n:find("bootprint") or n:find("shoeprint") then
+                    keep=keep or cameraFX.footprints
+                elseif n:find("blood") or n:find("gore") or n:find("splatter") then
+                    keep=keep or cameraFX.blood
+                elseif n:find("scorch") or n:find("explosion") or n:find("blastmark") or n:find("burnmark") or n:find("grenadedecal") then
+                    keep=keep or cameraFX.blasts
+                    state.scorchPath=path or state.scorchPath
+                elseif matches(id) then
+                    keep=keep or cameraFX.bullets
+                    state.impactPath=state.impactPath or path
+                end
+            end)
+            if keep then
+                -- Avoid zero lifetime (some pools interpret it as immediate expiry).
+                -- Grow ahead of actual usage without preallocating a giant pool.
+                local used=get(function()return row.Decals:GetArrayNum()end) or get(function()return #row.Decals end)
+                local quota=type(used)=="number" and used+1024 or (state.markReserve or 1024)
+                -- No pair of normalized surface normals can reach a dot product of 2.
+                if type(row.DecalOverlapNormalDot)=="number" then row.DecalOverlapNormalDot=2 end
+                if type(row.DecalOverlapPercentage)=="number" then row.DecalOverlapPercentage=0 end
+                if row.LifeTime~=100000000 then row.LifeTime=100000000 end
+                if row.OpacityFadeTime~=0 then row.OpacityFadeTime=0 end
+                if not used or used+256>=row.DecalQuota then row.DecalQuota=math.max(row.DecalQuota,quota) end
+                if row.LifeTime==100000000 and row.DecalQuota>=(used or 0) then changed=changed+1 end
+            end
+            if report then log("Bullet holes group "..tostring(index).." keep="..tostring(keep).." material="..tostring(first)) end
+        end)
+        if report or state.markCount~=changed then log("Persistent decal groups="..changed.." "..short(key)) end
+        state.markReserve=(state.markReserve or 1024)+1024
+        state.markReport,state.markCount=key,changed
+    end
+    return function(state,w,gs,gm,t)
+        local ok,err=pcall(update,state,w,gs,gm,t)
+        if not ok and not state.markError then state.markError=true log("Bullet holes error "..tostring(err):sub(-180)) end
+    end
+end)()
 local function tick(i)
     sprintWorld=nil
     if session then session.motionEnabled=false end
@@ -4507,9 +7813,9 @@ local function tick(i)
     if not valid(gm) then gm=get(function() return gs.AuthorityGameMode end) end
     if not readyForLobby(w,gm,pc,gs) then return end
     if lobbyTick(w,gm,pc,gs) then
-        if terminal and not terminal.travel and not terminal.request then sprintWorld=name(w) end
+        if terminal and not terminal.travel and not terminal.request then sprintWorld=name(w) bulletMarks(terminal,w,gs,gm,terminal.time) end
         session=nil
-        if terminal and recoilScale>0 and not terminal.request and not terminal.travel and
+        if terminal and (cameraFX.enabled or cameraFX.blasts or smoke.fog or recoilScale>0) and not terminal.request and not terminal.travel and
             not terminal.resume and not terminal.shotError and not pending then
             terminal.shotPlayer=name(pc)
             terminal.lobbyWorld=name(w)
@@ -4527,16 +7833,32 @@ local function tick(i)
     local t=get(function() return gs:GetServerWorldTimeSeconds() end)
     if type(t)~="number" then return end
     if not session or session.key~=name(gm) or t<session.time then
-        session={index=index,key=name(gm),marks={},count=0,history={},serial=0}
+        session={ffa=tri.solo and tri.target==playlist[index].map and playlist[index].mode==modes[3],trial=tri.solo and playlist[index].mode==modes[3] and tri.target==playlist[index].map,index=index,key=name(gm),marks={},count=0,history={},serial=0}
     end
     local s=session
+    if not s.travel then bulletMarks(s,w,gs,gm,t) end
     s.thunder=playlist[index].map=="PL_Endeavor_P"
     s.time=t
     s.motionEnabled=false
-    if (s.held and next(s.held)) or (s.weaponJobs and next(s.weaponJobs)) or (s.brawlers and next(s.brawlers)) then
+    if next(s.evasion or {}) and (phase~="InProgress" or s.travel or s.switching or get(function()return gs:IsMatchBetweenRounds()end) or get(function()return gs:IsInPostMatchLinger()end)) then
+        local byName={}
+        for _,ps in ipairs(list("PlayerState")) do if same(ps,w) then byName[name(ps)]=ps end end
+        teamWeapons.evasionTick(s,w,t,byName,true)
+    end
+    if next(s.dashes or {}) or (s.flights and next(s.flights)) or (s.held and next(s.held)) or (s.weaponJobs and next(s.weaponJobs)) or (s.brawlers and next(s.brawlers)) then
         local flush=phase~="InProgress" or s.travel~=nil or s.switching==true
             or get(function() return gs:IsMatchBetweenRounds() end)==true
             or get(function() return gs:IsInPostMatchLinger() end)==true
+        if next(s.dashes or {}) then
+            local players={}
+            for _,ps in ipairs(list("PlayerState")) do if same(ps,w) then players[name(ps)]=ps end end
+            for k,j in pairs(s.dashes) do
+                if flush or t-j.start>1.6 then
+                    pcall(teamWeapons.cancelDash,j,players[k])
+                    s.dashes[k]=nil
+                end
+            end
+        end
         finishSkills(s,w,t,flush)
         teamWeapons.service(s,w,t,flush)
     end
@@ -4544,7 +7866,37 @@ local function tick(i)
         log("rotation arrived "..playlist[index].label)
         pending=nil
     end
+    if phase=="InProgress" and not s.travel and not s.switching and gm.NumPlayers==1 then
+        tri.keepSkins(s,w,pc)
+    end
     if terminal then log("entered match "..playlist[index].label) terminal=nil end
+    if s.trial then
+        terminal=nil
+        tri.poll(s,w,gm,gs,pc,t,phase)
+        local rendered,why=pcall(tri.ui,s,w,gs,pc,t)
+        if not rendered and not s.uiError then s.uiError=true log("FFA UI error "..tostring(why)) end
+        if phase=="PreMatchCountdown" then
+            s.countdown=s.countdown or t
+            if s.ffa then
+                tri.draft(s,w,pc,t)
+                if s.balanced then tri.seed(s,w,gs) end
+            elseif s.balanced then randomRoster(s,w,pc,t) end
+        elseif phase=="InProgress" and not get(function()return gs:HasMatchEnded()end) then
+            s.played=true
+            sprintWorld=name(w)
+            s.motionEnabled=true
+            s.motionWorld=sprintWorld
+            s.active=s.active or t
+            if s.ffa then
+                if s.balanced then tri.space(s,w) end
+                tri.draft(s,w,pc,t)
+            end
+            if s.balanced then tri.combat(s,w,pc,t) end
+        elseif s.played and s.balanced and (phase=="WaitingPostMatch" or phase=="PostMatch" or get(function()return gs:HasMatchEnded()end)) then
+            finish(s,w,gs,pc,t)
+        end
+        return
+    end
     if phase=="WaitingToStart" or phase=="PreMatchCountdown" then
         local clock=get(function() return os.time() end) or t
         s.began=s.began or clock
@@ -4612,7 +7964,7 @@ local function tick(i)
         s.shotError,s.shots,s.vestCheck=nil,nil,nil
         log("bHaptics retrying local weapon")
     end
-    if ready and (recoilScale>0 or impact.power>0) and not s.shotError then
+    if ready and (cameraFX.enabled or cameraFX.blasts or smoke.fog or recoilScale>0 or impact.power>0) and not s.shotError then
         s.shotPlayer=name(pc)
         shotSession=s
     else
@@ -4661,7 +8013,11 @@ local function tick(i)
     if t-s.active>=3 then selection(s,pc,gs,t) end
     s.motionEnabled,s.motionWorld=true,name(w)
     sprintWorld=s.motionWorld
-    if s.sample and t-s.sample<(heist and 0.48 or 1.9) then return end
+    if s.sample and t-s.sample<(heist and 0.48 or 1.9) then
+        local ok,err=pcall(teamWeapons.travelCheck,s,w,t)
+        if not ok and not s.travelCheckError then s.travelCheckError=true log("AI slide check "..tostring(err)) end
+        return
+    end
     s.sample=t
     s.samples=(s.samples or 0)+1
     i=s.samples
@@ -4688,6 +8044,11 @@ local function tick(i)
             if not ok and not s.snapError then s.snapError=true log("snapshot "..tostring(err)) end
         end
         if r.live and r.pos then live[#live+1]=r end
+    end
+    pcall(smoke.combat,s,w,t,live)
+    if playlist[index].mode==modes[1] then
+        local ok,err=pcall(teamWeapons.watchDrone,s,w,live,t)
+        if not ok and not s.droneError then s.droneError=true log("Uplink pickup check "..tostring(err)) end
     end
     if s.kits and t>=(s.portraitAt or 0) then
         s.portraitAt=t+1.8
@@ -4718,9 +8079,16 @@ local function tick(i)
     -- Randomize only the tactical pass, retaining native restart priority.
     local candidates={}
     for _,r in ipairs(live) do
-        if not r.human and t>=(r.h.nextTactics or 0) then
-            r.h.nextTactics=t+1.25
-            candidates[#candidates+1]=r
+        if not r.human then
+            local tactical=t>=(r.h.nextTactics or 0)
+            if tactical then
+            local started,dashing=pcall(teamWeapons.tryDash,s,r,live,t)
+            if not started and not s.dashError then s.dashError=true log("AI dash error "..tostring(dashing)) end
+            end
+            local moved,moveErr=pcall(teamWeapons.evade,s,r,live,t)
+            if not moved and not s.evadeError then s.evadeError=true log("AI evasion error "..tostring(moveErr):sub(1,140)) end
+            if tactical then r.h.nextTactics=t+1.25 end
+            if tactical and not (s.evasion and s.evasion[name(r.ps)] and s.evasion[name(r.ps)].botSlide) and not (s.dashes and s.dashes[name(r.ps)]) then candidates[#candidates+1]=r end
         end
     end
     for _,r in ipairs(shuffle(candidates)) do
@@ -4746,7 +8114,7 @@ local function tick(i)
         elseif calls<2 and (r.thunder or #points>0) and not (r.human and s.half) and restart(r,gm,points,live,t) then calls=calls+1 end
     end
 end
-log("Loaded v0.72. Startup hold: 20 seconds before first game poll.")
+log("Loaded v1.54. Startup hold: 20 seconds before first game poll.")
 pcall(impact.bind)
 local retryKeyOk=pcall(function()
     RegisterKeyBind(Key.F9,function() manualVest=true end)
@@ -4757,23 +8125,29 @@ log("bHaptics F9 retry binding="..tostring(retryKeyOk))
 local generation,waiting,i,step=0,0,0,0
 local function dispatch(main,slideOnly)
     if slideOnly then
-        if not sprintWorld or not crouchSlide.active() then return end
+        if teamWeapons.arcPending(session) then pcall(teamWeapons.frame,session,true) end
+        if not sprintWorld or not (holdSprint.quickPress or trackedRun.held or crouchSlide.active() or sprintArms.active) then return end
         local pc=controller(false)
         if valid(pc) and name(pc:GetWorld())==sprintWorld then
-            crouchSlide.sample(pc,session,terminal)
-        else crouchSlide.reset() end
+            if holdSprint.quickPress then holdSprint.quickPress(pc) end
+            if sprintArms.active then pcall(sprintArms.sample,pc) end
+            if crouchSlide.active() then crouchSlide.sample(pc,session,terminal) end
+        else sprintArms.active=false crouchSlide.reset() end
         return
     end
     if main then
         i=i+1
         tick(i)
     end
+    sprintArms.active=false
     if sprintWorld then
         local ok,err=pcall(function()
             local pc=controller(false)
             if valid(pc) and name(pc:GetWorld())==sprintWorld then
                 crouchSlide.sample(pc,session,terminal)
+                cameraFX.sliding=crouchSlide.active()
                 holdSprint.sample(pc)
+                pcall(sprintArms.sample,pc)
                 if (session and session.motionEnabled and not session.switching and not session.travel and not session.request)
                     or (not session and terminal and not terminal.travel and not terminal.request) then
                     floorFade(pc)
@@ -4789,6 +8163,7 @@ local function dispatch(main,slideOnly)
             session.motionErr=true log("AI frame error "..tostring(err):sub(1,140))
         end
     end
+    cameraFX.sliding=crouchSlide.active()
     local s=shotSession
     if s and (s==session or s==terminal) and not s.shotError and not s.switching and
         not s.request and not s.travel and skipPolls==0 then
@@ -4813,7 +8188,7 @@ LoopAsync(interval,function()
         step=0
     end
     local slideOnly=elapsed<50
-    if slideOnly and (not sprintWorld or not crouchSlide.active() or skipPolls>0) then return false end
+    if slideOnly and (skipPolls>0 or ((not sprintWorld or not ((holdSprint and holdSprint.quickPress) or (trackedRun and trackedRun.held) or crouchSlide.active() or (sprintArms and sprintArms.active))) and not (session and teamWeapons.arcPending(session)))) then return false end
     if not slideOnly then elapsed=0 end
     local main=not slideOnly and step==0
     if not slideOnly then step=(step+1)%5 end
@@ -4828,7 +8203,7 @@ LoopAsync(interval,function()
         if main then skipPolls=skipPolls-1 end
         return false
     end
-    if not main and not sprintWorld and not shotSession and not (session and session.motionEnabled and (session.strides or session.brawlers)) then return false end
+    if not main and not sprintWorld and not shotSession and not (session and session.motionEnabled and (session.strides or session.brawlers or next(session.dashes or {}))) then return false end
     waiting=0
     generation=generation+1
     local ticket=generation
@@ -4836,7 +8211,10 @@ LoopAsync(interval,function()
     local scheduled,why=pcall(function()
         ExecuteInGameThread(function()
             if ticket~=generation then return end
+            -- All references expire before returning to Unreal, even on errors.
+            frameCache={}
             local ok,err=pcall(dispatch,main,slideOnly)
+            frameCache=nil
             queued=false
             if not ok then crouchSlide.reset() shotSession=nil log("tick failed "..tostring(err):sub(-150)) end
         end)

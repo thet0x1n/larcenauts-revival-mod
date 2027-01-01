@@ -1,5 +1,5 @@
 local f=assert(io.open("payload/ue4ss/Mods/CanalProbe/scripts/main.lua","rb"))
-local code=assert(f:read("*a"):match('^(.-)log%("Loaded v0%.72%.'));f:close()
+local code=assert(f:read("*a"):match('^(.-)log%("Loaded v1%.54%.'));f:close()
 local hold=assert(load(code.."\nreturn holdSprint"))()
 function FName(k)return k end
 local pc,p={},{}
@@ -23,7 +23,7 @@ function m:IsMovingOnGround()return ground end
 local pos,wall,added=0,false,0
 function p:K2_GetActorLocation()return {X=pos,Y=0,Z=10} end
 function p:K2_AddActorWorldOffset(d,sweep,hit,teleport)
-    assert(sweep and not teleport and d.X>0 and d.X<=42 and d.Y==0 and d.Z==0)
+    assert(sweep and not teleport and d.X>0 and d.X<=56 and d.Y==0 and d.Z==0)
     count=count+1
     if wall then hit.bBlockingHit=true return end
     pos=pos+d.X
@@ -83,8 +83,8 @@ for _,hz in ipairs({75,90,120,144}) do
         if elapsed>.30 then late=math.max(late,velocity) end
     end
     print("Dive",hz,added-before,peak,late,elapsed)
-    assert(peak>1880 and peak<=1891 and late<565 and elapsed>=.72 and elapsed<.74)
-    assert(not slide.active() and added-before>275 and added-before<500)
+    assert(peak>2519 and peak<=2521 and late<605 and elapsed>=1 and elapsed<1.02)
+    assert(not slide.active() and added-before>500 and added-before<800)
 end
 local file=assert(io.open("payload/ue4ss/Mods/CanalProbe/scripts/main.lua","rb"))
 local src=file:read("*a") file:close()
@@ -120,7 +120,7 @@ local function normal(g)
     return {X=-g*nz,Y=0,Z=nz}
 end
 function p:K2_AddActorWorldOffset(d,sweep,hit,teleport)
-    assert(sweep and not teleport and d.X>0 and d.X<=42 and d.Y==0)
+    assert(sweep and not teleport and d.X>0 and d.X<=56 and d.Y==0)
     if stopAtWall and d.Z>0 then
         hit.bBlockingHit=true hit.ImpactNormal={X=-1,Y=0,Z=0} return
     end
@@ -147,7 +147,7 @@ for _,g in ipairs({.15,.5,.9,-.5}) do
         tick()
         assert(slide.active() and math.abs(z-z0-(pos-x0)*g)<1e-5)
     end
-    for i=1,14 do tick() end
+    for i=1,42 do tick() end
     assert(not slide.active())
 end
 start(.5) tick() grade=0 local crest=z tick() assert(z==crest and slide.active())
@@ -214,7 +214,7 @@ for _,hz in ipairs({75,90,120,144}) do
     local function distance(edge)
         start(0)
         local origin=pos
-        for i=1,hz do
+        for i=1,hz+1 do
             if i/hz>=edge then m.MovementMode=3 p.CrouchAlpha=0 end
             now=now+1/hz pos=pos+speed/hz
             slide.sample(pc,match,lobby)

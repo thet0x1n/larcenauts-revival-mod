@@ -1,6 +1,6 @@
 -- Mock UE4SS reflection and gameplay, including both teams and a human patient.
 local f=assert(io.open("payload/ue4ss/Mods/CanalProbe/scripts/main.lua","rb"))
-local code=assert(f:read("*a"):match('^(.-)log%("Loaded v0%.72%.'));f:close()
+local code=assert(f:read("*a"):match('^(.-)log%("Loaded v1%.54%.'));f:close()
 local api=assert(load(code.."\nreturn teamWeapons"))()
 local function obj(n)
  return {GetFullName=function()return n end,IsValid=function()return true end}
@@ -84,3 +84,114 @@ blue.ps.bDoingObjective=false s.weaponJobs=nil
 p.hidden=true q.hidden=true h.hidden=true v.hidden=true simulate(18)
 assert(p.n+q.n==n)
 print("Both teams reverse and pause, human, VOD, healing, objective, walls, ledges and hidden targets passed")
+do
+ local r,b=row("Mobility",2,100,0)
+ local enemy,z=row("Target",3,100,650)
+ local group={r,enemy}
+ local solo={ffa=true}; api.duels(solo,group,5); assert(solo.duels[r.ps:GetFullName()] and solo.duels[enemy.ps:GetFullName()])
+ local map={[r.ps:GetFullName()]=r.ps}
+ local s={active=0}
+ nav.ledge=false nav.wall=false
+ b.CharacterMovement={MovementMode=1}
+ local jumps,slides,crouches=0,0,0
+ function b:GetVelocity()return {X=400,Y=0,Z=0}end
+ function b:LaunchCharacter(v,x,y)assert(v.Z>584 and v.Z<585 and not x and y) jumps=jumps+1 end
+ function b:SetManualCrouching(on)self.bManualCrouch=on if on then crouches=crouches+1 end end
+ function b:K2_AddActorWorldOffset(d,sweep)assert(sweep and d.X<=22)slides=slides+1 end
+ for i=1,100 do
+    local t=i*12
+    api.evade(s,r,group,t)
+    api.evasionTick(s,w,t+.05,map,false)
+    api.evasionTick(s,w,t+2,map,false)
+    assert(not b.bManualCrouch)
+ end
+ assert(jumps>0 and slides>0 and crouches>slides)
+ local hits=jumps+crouches
+ r.ps.bDoingObjective=true
+ for i=101,130 do api.evade(s,r,group,i*12) end
+ assert(hits==jumps+crouches)
+ r.ps.bDoingObjective=false
+ nav.ledge=true
+ local old=slides
+ for i=131,160 do api.evade(s,r,group,i*12) api.evasionTick(s,w,i*12+.05,map,false) api.evasionTick(s,w,i*12+.1,map,true) end
+ assert(slides==old and not b.bManualCrouch)
+end
+do
+ local r,b=row("Slider",0,100,0)
+ local k=r.ps:GetFullName()
+ b.CharacterMovement={MovementMode=1}
+ nav.ledge=false nav.wall=false
+ function b:GetVelocity()return {X=0,Y=0,Z=0}end
+ function b:SetManualCrouching(on)self.low=on end
+ function b:K2_AddActorWorldOffset(d,sweep)assert(sweep and d.X<=22)r.pos.X=r.pos.X+d.X end
+ local s={evasion={[k]={id="slider",body=r.h.body,controller=r.c:GetFullName(),botSlide=true,x=1,y=0,speed=600,start=1,expires=2,origin={X=0,Y=0}}}}
+ for i=1,21 do api.evasionTick(s,w,1+i*.05,{[k]=r.ps},false) if i==1 then assert(math.abs(r.pos.X-120)<.01) end end
+ assert(r.pos.X>650 and r.pos.X<730 and b.low==false,r.pos.X)
+end
+do
+ local r,b=row("Runner",0,100,0)
+ local key=r.ps:GetFullName()
+ local s={active=0}
+ b.CharacterMovement={MovementMode=1}
+ nav.ledge=false nav.wall=false
+ function b:GetVelocity()return {X=0,Y=510,Z=0}end
+ function b:SetManualCrouching(on)self.low=on end
+ function b:K2_AddActorWorldOffset(d,sweep)assert(sweep and d.X==0 and d.Y<=22)r.pos.Y=r.pos.Y+d.Y end
+ api.evade(s,r,{r},10.5)
+ assert(not s.evasion)
+ api.evade(s,r,{r},12)
+ assert(s.evasion[key].route and b.low)
+ for i=1,21 do api.evasionTick(s,w,12+i*.05,{[key]=r.ps},false) end
+ assert(r.pos.Y>400 and r.pos.X==0 and not b.low)
+ api.evade(s,r,{r},13)
+ assert(not s.evasion[key])
+end
+do
+ roster={}
+ local r,b=row("Rush",0,100,0)
+ local k=r.ps:GetFullName()
+ local s={active=0,history={[r.c:GetFullName()]=r.h}}
+ r.h.id="Rush"
+ b.CharacterMovement={MovementMode=1}
+ function b:GetVelocity()return {X=500,Y=0,Z=0}end
+ function b:SetManualCrouching(on)self.low=on end
+ function b:K2_AddActorWorldOffset(d,sweep)assert(sweep)r.pos.X=r.pos.X+d.X end
+ local prev,n=nil,0
+ for i=1,240 do
+    local t=i/20
+    api.evasionTick(s,w,t,{[k]=r.ps},false)
+    if i%5==0 then
+        api.travelCheck(s,w,t)
+        local j=s.evasion and s.evasion[k]
+        if j and j.start==t then
+            assert(j.route and (not prev or t-prev>=2.4 and t-prev<3.6))
+            prev,n=t,n+1
+        end
+    end
+ end
+ assert(n>=3 and n<=5,n)
+ local e=row("Threat",1,100,r.pos.X+500)
+ function b:GetVelocity()return {X=0,Y=0,Z=0}end
+ function b:LaunchCharacter()end
+ api.evasionTick(s,w,14,{[k]=r.ps},true)
+ local count=0
+ for i=1,60 do
+    api.evade(s,r,{r,e},20+4*i)
+    local j=s.evasion[k]
+    if j and j.combat then assert(r.h.routeSlideAt<=20+4*i+2.25) assert(j.x<0 and math.abs(j.y)>.8) count=count+1 end
+    api.evasionTick(s,w,21+4*i,{[k]=r.ps},true)
+ end
+ assert(count>0)
+end
+assert(api.harderBots)
+api.harderBots=false
+local disabled={active=1,duels={old={}}}
+api.duels(disabled,{blue,red},4)
+assert(not disabled.duels)
+local bot,body=row("Optional",0,100,0)
+body.CharacterMovement={MovementMode=1}
+function body:GetVelocity()return {X=500,Y=0,Z=0}end
+function body:LaunchCharacter()error("jump when disabled")end
+function body:SetManualCrouching()error("crouch when disabled")end
+for t=5,60 do api.evade(disabled,bot,{bot,red},t) end
+assert(not disabled.evasion and not bot.h.routeSlideAt)

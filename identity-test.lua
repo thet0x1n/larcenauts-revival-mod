@@ -1,11 +1,11 @@
 local file=assert(io.open("payload/ue4ss/Mods/CanalProbe/scripts/main.lua","rb"))
 local src=file:read("*a") file:close()
-local retain,paint=assert(load(src:match('^(.-)log%("Loaded v0%.72%.').."\nreturn retainSpecialist,portraits"))()
+local retain,paint=assert(load(src:match('^(.-)log%("Loaded v1%.54%.').."\nreturn retainSpecialist,portraits"))()
 function FName(n)return {ToString=function()return n end}end
 local function obj(n)return {IsValid=function()return true end,GetFullName=function()return n end}end
 local world=obj("world")
-for team=0,1 do
- for _,id in ipairs({"VOD","Bones"}) do
+for team=0,11 do
+ for _,id in ipairs({"VOD","Bones","Hunter","Guardian","Infiltrator","ARCL6","Salters","Bosun"}) do
     local ps,c=obj("bot state"),obj("BotAIController mock")
     c.PlayerState=ps
     local skin,kit=id.."-Skin02",id.."-Default"
@@ -23,6 +23,7 @@ for team=0,1 do
         ps.ProfessionOnNextSpawn=FName("Hunter")
         ps.SkinOnNextSpawn=FName("Hunter-Default")
         ps.WeaponLayoutOnNextSpawn=FName("Hunter-Deadeye")
+        if i==2 then r.h={body=h.body} end
         r.live=i%2==1
         retain(s,r)
         assert(ps.ProfessionOnNextSpawn:ToString()==id and ps.WeaponLayoutOnNextSpawn:ToString()==kit and ps.SkinOnNextSpawn:ToString()==skin)

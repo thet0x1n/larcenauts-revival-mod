@@ -2,7 +2,7 @@
 local f=assert(io.open("payload/ue4ss/Mods/CanalProbe/scripts/main.lua","rb"))
 local src=f:read("*a");f:close()
 assert(not src:find("GetSelectedWeapon%s*%(%s*%)"))
-local code=assert(src:match('^(.-)log%("Loaded v0%.72%.'))
+local code=assert(src:match('^(.-)log%("Loaded v1%.54%.'))
 local held,stable,sight=assert(load(code.."\nreturn heldShots,stableWeaponOwner,inspectSight"))()
 local function obj(n)
  return {GetFullName=function() return n end,IsValid=function()return true end}

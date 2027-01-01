@@ -1,6 +1,6 @@
 -- Synthetic local-match tests. Run from the project root with Lua 5.4.
 local f=assert(io.open("payload/ue4ss/Mods/CanalProbe/scripts/main.lua","rb"))
-local code=assert(f:read("*a"):match('^(.-)log%("Loaded v0%.72%.'));f:close()
+local code=assert(f:read("*a"):match('^(.-)log%("Loaded v1%.54%.'));f:close()
 local draft,tactics,finish=assert(load(code.."\nseed=32007 return randomRoster,botTactics,finishSkills"))()
 local function obj(id) return {IsValid=function()return true end,GetFullName=function()return id end} end
 function FName(n)return {ToString=function()return n end}end

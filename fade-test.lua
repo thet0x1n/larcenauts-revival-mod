@@ -1,5 +1,5 @@
 local f=assert(io.open("payload/ue4ss/Mods/CanalProbe/scripts/main.lua","rb"))
-local code=assert(f:read("*a"):match('^(.-)log%("Loaded v0%.72%.'));f:close()
+local code=assert(f:read("*a"):match('^(.-)log%("Loaded v1%.54%.'));f:close()
 local sample=assert(load(code.."\nreturn floorFade"))()
 PropertyTypes={FloatProperty=1}
 function StaticFindObject(k)return k end

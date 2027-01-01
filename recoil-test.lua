@@ -1,7 +1,7 @@
 -- Lua 5.4, run in the extracted source folder. Simulated objects only.
 local f=assert(io.open("payload/ue4ss/Mods/CanalProbe/scripts/main.lua","rb"))
 local src=f:read("*a");f:close()
-local code=assert(src:match('^(.-)log%("Loaded v0%.72%.'))
+local code=assert(src:match('^(.-)log%("Loaded v1%.54%.'))
 local sample,held,poll=assert(load(code.."\nreturn shotSample,heldShots,recoilPoll"))()
 function FString(x) return x end
 local function obj(n)
@@ -99,3 +99,54 @@ fixed.bSimulatingWeaponFire=true
 sample(rec,fixed,"R",5.04,lib)
 assert(#output==n+1)
 print("Unchanged clip match recoil passed")
+local fx,hit,fire=assert(load(code.."\nreturn cameraFX,impact,shotSample"))()
+local r={hands={},specialist="Hunter",noVest=true}
+fx.shot(r,"launcher") assert(not r.kick)
+fx.enabled=true
+local mag=gun("SniperRifle")
+fire(r,mag,"R",1,nil) assert(not r.kick)
+mag.clip=21 fire(r,mag,"R",1.1,nil)
+local heavy=r.kick r.kick=nil fx.shot(r,"smg") assert(heavy==.78 and r.kick==.15)
+function p:GetHealth()return self.hp end
+p.hp=100 hit.poll(r,p,pc,1,nil)
+p.hp=60 hit.poll(r,p,pc,1.2,nil) assert(math.abs(r.kick-1.45)<.0001)
+local ac=obj("AudioComponent smoke")
+ac.Sound=obj("SoundCue /Game/Bomb.Explosion_Cue")
+ac.bAllowSpatialization=true
+function ac:IsPlaying()return true end
+function ac:K2_GetComponentLocation()return {X=160,Y=0,Z=0} end
+function p:K2_GetActorLocation()return {X=0,Y=0,Z=0} end
+function FindAllOf()return {ac} end
+fx.blast(r,p,1.2) assert(r.kick==2.25)
+local template=obj("template")
+template.OscillationDuration=0 template.OscillationBlendInTime=0 template.OscillationBlendOutTime=0
+local function axes()return {X={Amplitude=0,Frequency=0,InitialOffset=0},Z={Amplitude=0,Frequency=0,InitialOffset=0}} end
+template.LocOscillation=axes()
+local live=obj("shake")
+live.LocOscillation=axes()
+live.OscillatorTimeRemaining=0
+function StaticFindObject(path)return path:find("Default__") and template or obj("class") end
+local calls=0
+pc.PlayerCameraManager={StartCameraShake=function(_,cls,level)
+ calls=calls+1 assert(template.OscillationDuration==.145 and level==2.25)
+ return live end}
+fx.flush(r,pc,1.2) assert(calls==1 and r.shakeOK and template.OscillationDuration==0)
+assert(live.OscillatorTimeRemaining==.145 and live.LocOscillation.X.Amplitude==-10.8 and live.LocOscillation.Z.Amplitude==5.7 and template.LocOscillation.X.Amplitude==0)
+fx.queue(r,.6) fx.flush(r,pc,1.25) assert(calls==1)
+fx.blast(r,p,1.4) assert(not r.kick)
+pc.PlayerCameraManager.StartCameraShake=function()error("failed start")end
+fx.shot(r,"rifle") fx.flush(r,pc,2) assert(not r.shakeOK and template.LocOscillation.X.Amplitude==0)
+local scans=0
+function FindAllOf()scans=scans+1 return {ac}end
+local lobby={lobby=true}
+ac.Sound=obj("SoundCue /Game/x.snd_grenade_roll_impact_cc")
+for j=0,19 do fx.blast(lobby,p,10+j*.05) end
+assert(not lobby.kick and scans==4)
+fx.sliding=true fx.blast(lobby,p,11) assert(scans==4)
+fx.sliding=false
+ac.Sound=obj("SoundCue /Game/x.prof5_gren_explosion_cue")
+lobby.nextKick=11.12
+fx.blast(lobby,p,11.01)
+assert(not lobby.kick and lobby.pendingBlast==2.25)
+fx.blast(lobby,p,11.13)
+assert(lobby.kick==2.25 and not lobby.pendingBlast)

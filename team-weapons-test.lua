@@ -1,6 +1,6 @@
 -- Mock UE4SS reflection and gameplay, including both teams and a human patient.
 local f=assert(io.open("payload/ue4ss/Mods/CanalProbe/scripts/main.lua","rb"))
-local code=assert(f:read("*a"):match('^(.-)log%("Loaded v0%.72%.'));f:close()
+local code=assert(f:read("*a"):match('^(.-)log%("Loaded v1%.54%.'));f:close()
 local api=assert(load(code.."\nreturn teamWeapons"))()
 local function obj(n)
  return {GetFullName=function()return n end,IsValid=function()return true end}
@@ -54,6 +54,21 @@ local function weapon(n,ammo)
  g.AI_Fire=fn({},function(self)self.firing=true end)
  g.AI_StopFire=fn({},function(self)self.firing=false end)
  return g
+end
+local function pouch89(bag,peek)
+    bag.GetNextAvailableGrenade=fn({},function()
+        local g=peek()
+        if g~=bag.removed then return g end
+    end)
+    bag.RemoveGrenade=fn({{"Grenade","ObjectProperty"}},function(_,g)
+        if g~=peek() or bag.reject then return false end
+        bag.removed=g
+        if not g.GetAttachParentActor then function g:GetAttachParentActor()return nil end end
+    end)
+    bag.AddGrenade=fn({{"GrenadeToAdd","ObjectProperty"}},function(_,g)
+        assert(g==bag.removed)
+        bag.removed=nil
+    end)
 end
 for k=0,1 do
  roster={}
@@ -133,11 +148,51 @@ for team=0,1 do
     assert(not api.plan(s,r,live,13))
  end
 end
+for team=0,3 do for rival=0,3 do if rival~=team then
+ roster={}
+ local s={active=0,trial=true}
+ local r,p=row("Profession8_PlayerCharacterBP_C",team,100,0)
+ local z,zp=row("opponent",rival,100,601)
+ local hands,gunCalls,moved={},0,false
+ function StaticFindObject()return {SimpleMoveToActor=function(_,c,target)moved=c==r.c and target==zp end}end
+ function p:GetWeaponInAttachSlot()gunCalls=gunCalls+1 end
+ function r.c:FireEquippedWeapon()gunCalls=gunCalls+1 end
+ function p:CanFireWeapons()return false end
+ for _,key in ipairs({"MeleeLHSkill","MeleeRHSkill"})do
+    local arm=obj("PlayerMeleeSkill "..key)
+    p[key]=arm
+    function arm:CanActivate()return self.blocked and 7 or 0 end
+    function arm:IsSkillActive()return self.busy==true end
+    arm.ActivateSkill=fn({},function(self)hands[#hands+1]=key self.busy=true end)
+    arm.DeactivateSkill=fn({},function(self)self.busy=false end)
+ end
+ assert(not api.plan(s,r,{r,z},4) and moved)
+ z.pos.X=180
+ assert(api.plan(s,r,{r,z},8))
+ for i=1,4 do api.service(s,w,8+i*.25,false) end
+ assert(hands[1]=="MeleeRHSkill" and hands[2]=="MeleeLHSkill" and not p.MeleeRHSkill.busy)
+ zp.hidden=true
+ api.service(s,w,9.5,false)
+ assert(not p.MeleeLHSkill.busy and not r.c.focus)
+ zp.hidden=false
+ p.MeleeLHSkill.blocked=true
+ assert(api.plan(s,r,{r,z},11))
+ api.service(s,w,11.25,false);api.service(s,w,11.5,false)
+ assert(hands[3]=="MeleeRHSkill")
+ z.team=team
+ api.service(s,w,11.75,false)
+ assert(not p.MeleeRHSkill.busy)
+ z.team=rival
+ p.MeleeLHSkill,p.MeleeRHSkill=nil,nil
+ assert(api.plan(s,r,{r,z},13))
+ api.service(s,w,13.25,false);api.service(s,w,13.5,false)
+ assert(#hands==3 and gunCalls==0)
+end end end
 for team=0,1 do
  roster={}
  local s={active=0}
  local r,p=row("Profession8_PlayerCharacterBP_C",team,100,0)
- local z,zp=row("opponent",1-team,100,801)
+ local z,zp=row("opponent",1-team,100,601)
  local hands,gunCalls,moved={},0,false
  function StaticFindObject()return {SimpleMoveToActor=function(_,c,target)moved=c==r.c and target==zp end}end
  function p:GetWeaponInAttachSlot()gunCalls=gunCalls+1 end
@@ -221,7 +276,7 @@ for team=0,1 do
     api.service(s,w,20.25,false);api.service(s,w,20.50,false)
     assert(g.trigger==1)
     actor.c.focus=nil
-    api.service(s,w,20.75,false)
+    api.service(s,w,20.84,false)
     assert(actor.c.focus==(healer and ap or zp) and g.trigger==1)
     api.service(s,w,21,true)
     assert(g.trigger==0)
@@ -235,7 +290,7 @@ for team=0,1 do
  local item,vel
  body.GetActorInAttachSlot=fn({{"Slot","EnumProperty"}},function(_,i)if i==6 then return bag end end)
  body.GetCurrentGrenadeCount=fn({},function()return 1 end)
- bag.GetNextAvailableGrenade=fn({},function()return item end)
+ pouch89(bag,function()return item end)
  body.ServerThrowAbsorbable=fn({{"AbsorbableToThrow","ObjectProperty"},{"InitialLocation","StructProperty"},{"InitialVelocity","StructProperty"},{"ServerTimeWhenThrown","FloatProperty"}},function(_,o,start,v,t) if o==item and start.Z==45 and t>=30 then vel=v end end)
  z.pos.X=-1200
  local time=10
@@ -358,11 +413,22 @@ for team=0,1 do
 end
 print("Both specialists on both teams requested movement with no visible enemy and respected objective and movement cooldown")
 for _,kind in ipairs({"fist","arrow"}) do
- for _,reason in ipairs({"hit","native","lost","team","dodge","transition","signal","withdraw"}) do
+ for _,reason in ipairs(kind=="fist" and {"hit","native","lost","team","dodge","transition","signal","withdraw","short","missing","close","pair","edge","outside","small","unreadable"} or {"hit","native","lost","team","dodge","transition","signal","withdraw"}) do
     roster={}
     local s={active=0}
     local r,p=row((kind=="fist" and "Profession8" or "Vampire").."_PlayerCharacterBP_C",1,100,0)
-    local z,t=row("opponent41",0,100,kind=="fist" and (reason=="dodge" and 750 or 800) or 2100)
+    local z,t=row("opponent41",0,100,kind=="fist" and (reason=="close" and 100 or reason=="dodge" and 550 or 600) or 2100)
+    local ranges={pair=140,edge=155,outside=156,small=140,unreadable=140}
+    if ranges[reason] then
+        if reason~="small" and reason~="unreadable" then
+            table.remove(roster)
+            z,t=row("Profession8_PlayerCharacterBP_C_2",0,100,ranges[reason])
+        else z.pos.X=ranges[reason] end
+        if reason~="unreadable" then
+            p.CapsuleComponent={GetScaledCapsuleRadius=function()return 70 end}
+            t.CapsuleComponent={GetScaledCapsuleRadius=function()return reason=="small" and 40 or 70 end}
+        end
+    end
     local calls,ai=0,0
     t.ApplyDamage=fn({{"DamageAmount","FloatProperty"},{"DamageEvent","StructProperty"},{"EventInstigator","ObjectProperty"},
         {"DamageCauser","ObjectProperty"}},function(victim,n,event,c,src)
@@ -392,8 +458,19 @@ for _,kind in ipairs({"fist","arrow"}) do
     arm.ActivateSkill=fn({},function(self)self.busy=true end)
     arm.DeactivateSkill=fn({},function(self)self.busy=false end)
     local anim=obj("MTPlayerVODAnimBP_C")
+    anim.MaximumArmReach=80
+    anim.MaximumArmStretch=1.1
+    anim.RightHandMeleeLength=20
+    anim.RightWristToMeshTransform={Translation={X=35,Y=5,Z=8}}
     anim.RHPunch=false
     p.Mesh={GetAnimInstance=function()return anim end}
+    function p.Mesh:K2_GetComponentLocation()return {X=0,Y=0,Z=0} end
+    function p.Mesh:K2_GetComponentRotation()return {Yaw=0} end
+    if kind=="fist" then
+        FName=function(x)return x end
+        function p.Mesh:DoesSocketExist(key)return not ranges[reason] and reason~="missing" and reason~="close" and key=="hand_r" end
+        function p.Mesh:GetSocketLocation()return {X=reason=="short" and 80 or 600,Y=0,Z=32} end
+    end
     local g=weapon("Bow41",1)
     g.AI_Fire=fn({},function(self)ai=ai+1 self.firing=true end)
     p.slots[1]=g
@@ -407,14 +484,21 @@ for _,kind in ipairs({"fist","arrow"}) do
     else
         assert(anim.RHPunch and arm.busy and swings==(reason=="signal" and 0 or 1))
         assert(p.TrackedController1Location.Y<0 and p.TrackedController2Location.Y>0)
-        assert(p.TrackedController2Location.X>p.TrackedController1Location.X)
+        assert(p.TrackedController2Location.X==p.TrackedController1Location.X,"both hands start in guard")
+        if reason=="hit" then
+            api.motion(s,w,10.41,{[r.ps:GetFullName()]=r.ps,[z.ps:GetFullName()]=z.ps})
+            assert(math.abs(p.TrackedController2Location.X-600)<.01)
+            assert(anim.MaximumArmReach>=600 and anim.RightHandMeleeLength==600)
+            assert(anim.RightWristToMeshTransform.Translation.X==600)
+            assert(math.abs(p.TrackedController2Location.Y)<.01 and p.TrackedController1Location.X<30)
+        end
     end
     assert(calls==0)
     if reason=="native" then t.hp=75
     elseif reason=="lost" then t.hidden=true
     elseif reason=="team" then z.team=1
     elseif reason=="dodge" then z.pos.Y=160
-    elseif reason=="withdraw" then z.pos.X=kind=="fist" and 801 or 2500
+    elseif reason=="withdraw" then z.pos.X=kind=="fist" and 601 or 2500
     elseif reason=="signal" then
         arm.MeleeActor=obj("native fist")
         function g:GetAmmoInClip()return 0 end
@@ -423,11 +507,12 @@ for _,kind in ipairs({"fist","arrow"}) do
         api.service(s,w,10+i*.25,reason=="transition")
     end
     api.service(s,w,13,true)
-    assert(calls==((reason=="hit" or (kind=="fist" and reason=="signal")) and 1 or 0),kind.." "..reason.." "..calls)
+    assert(calls==((reason=="hit" or reason=="short" or reason=="missing" or reason=="outside" or reason=="small" or reason=="close" or reason=="pair" or reason=="edge" or reason=="unreadable" or (kind=="fist" and reason=="signal")) and 1 or 0),kind.." "..reason.." "..calls)
     assert(not anim.RHPunch and not arm.busy and not g.firing)
+    assert(anim.MaximumArmReach==80 and anim.RightHandMeleeLength==20 and anim.RightWristToMeshTransform.Translation.X==35)
  end
 end
-print("16 specialist fallback scenarios passed including 8 m contact and 8.01 m withdrawal")
+print("24 specialist fallback scenarios passed including 6 m contact and 6.01 m withdrawal")
 do
     roster={}
     local r=row("Vampire_PlayerCharacterBP_C",0,100,0)
@@ -460,19 +545,23 @@ do
     roster={}
     local s={active=0}
     local r,p=row("Profession8_PlayerCharacterBP_C",0,100,0)
-    local z,t=row("target42",1,100,1200)
+    local z,t=row("target42",1,100,850)
+    p.CharacterMovement={MaxWalkSpeed=420}
     p.bSprinting=false
     function p:CanSprint()return true end
     local toggles=0
     function p:OnRep_Sprinting()toggles=toggles+1 end
     api.plan(s,r,{r,z},10)
     api.service(s,w,10.25,false)
-    assert(p.bSprinting and toggles==1)
-    z.pos.X=300
+    assert(p.bSprinting and toggles==1 and p.CharacterMovement.MaxWalkSpeed==650)
+    p.bSprinting=false
+    api.service(s,w,10.35,false)
+    assert(p.bSprinting and toggles==2)
+    z.pos.X=100
     api.service(s,w,10.50,false)
-    assert(not p.bSprinting and toggles==2)
+    assert(not p.bSprinting and toggles==3 and p.CharacterMovement.MaxWalkSpeed==420)
     z.pos.X=1300
-    api.service(s,w,10.75,false)
+    api.service(s,w,10.84,false)
     assert(p.bSprinting)
     api.service(s,w,11,true)
     assert(not p.bSprinting and not next(s.brawlers))
@@ -564,7 +653,20 @@ do
         api.motion(s,w,15+.05*i,players)
         if i==4 then assert(vp.TrackedController2Location.X>85) end
     end
-    assert(vp.TrackedController2Location.X<30 and v.pos.X<=-150 and v.pos.X>=-160)
+    assert(vp.TrackedController2Location.X<30 and v.pos.X==0)
+    zp.row=z
+    z.pos.X=700
+    function vp:GetVelocity()return {X=250,Y=0,Z=0} end
+    function vp:K2_AddActorWorldOffset(d,swept,hit,teleport)
+        assert(swept and not teleport and math.abs(d.X-20)<.01)
+        v.pos={X=v.pos.X+d.X,Y=0,Z=0}
+    end
+    nav.wall=true
+    api.motion(s,w,16.05,players)
+    assert(v.pos.X==0)
+    nav.wall=false
+    api.motion(s,w,16.10,players)
+    assert(math.abs(v.pos.X-20)<.01)
     print("Rejected route, wall and ledge guards, punch extension, retraction and spacing passed")
 end
 do
@@ -626,7 +728,7 @@ do
     roster={}
     local s={active=0}
     local v,p=row("Profession8_PlayerCharacterBP_C",1,100,0)
-    local foe,f=row("rival44",0,100,801)
+    local foe,f=row("rival44",0,100,601)
     local ally,b=row("ally44",1,100,105)
     local players={}
     for _,r in ipairs({v,foe,ally}) do players[r.ps:GetFullName()]=r.ps end
@@ -641,7 +743,7 @@ do
     end
     api.plan(s,v,{v,foe,ally},10)
     api.react(s,players,10)
-    foe.pos.X=800
+    foe.pos.X=600
     f.hidden=true
     api.react(s,players,10.15)
     assert(hits==0)
@@ -653,9 +755,517 @@ do
     api.react(s,players,10.7)
     assert(hits==2)
     foe.team=1
-    api.react(s,players,10.75)
+    api.react(s,players,10.84)
     assert(not next(s.weaponJobs))
     api.react(s,players,10.95)
     assert(hits==2)
     print("VOD rapid acquisition, combo timing, blocked sight and team switch passed")
+end
+
+for _,case in ipairs({"low","noGrip","lost","full","partial","dropped"}) do
+    roster={}
+    local r,p=row("Combat87",0,100,0)
+    local e,target=row("Opponent87",1,100,1300)
+    local g=weapon("Rifle87",10)
+    local s={active=0}
+    p.slots[1]=g
+    r.ps.SkillEnergy=case=="low" and 9 or 10
+    g.GetEnergyToFire=fn({},function()return 10 end)
+    g.HasEnoughEnergyToFire=fn({},function()return r.ps.SkillEnergy>=10 end)
+    p.LeftGrabAxisValue,p.LeftTriggerAxisValue=0,0
+    p.IsStabilizingWeapon=fn({},function()return case~="noGrip" and p.LeftGrabAxisValue==1 end)
+    g.GetCurrentChargePct=fn({},function()return g.pct or 0 end)
+    local seq=""
+    g.SetSecondaryTriggerValue=fn({{"Value","FloatProperty"}},function(_,v)
+        assert(p.LeftGrabAxisValue==1)
+        seq=seq..(v==1 and "L" or "l")
+    end)
+    g.SetPrimaryTriggerValue=fn({{"Value","FloatProperty"}},function(_,v)
+        if v==1 then assert(g.pct==1 and p.LeftTriggerAxisValue==1) end
+        seq=seq..(v==1 and "R" or "r")
+    end)
+    api.plan(s,r,{r,e},10)
+    for i=1,22 do
+        if i==5 then
+            g.pct=case=="partial" and .8 or 1
+            if case=="lost" then target.hidden=true end
+            if case=="dropped" then r.ps.SkillEnergy=0 end
+        end
+        api.service(s,w,10+i*.25,false)
+    end
+    assert(seq==((case=="low" or case=="noGrip") and "" or case=="full" and "LRrl" or "Ll"),case..seq)
+    assert(p.LeftGrabAxisValue==0 and p.LeftTriggerAxisValue==0)
+end
+do
+    roster={}
+    local r,p=row("Infiltrator_PlayerCharacterBP_C_87",0,100,0)
+    local foe=row("Target87",1,100,850)
+    local s={active=0}
+    local bag,g=obj("GrenadePouch87"),obj("HandGrenade_Smoke_C")
+    local events=""
+    p.GetCurrentGrenadeCount=fn({},function()return events=="" and 1 or 0 end)
+    p.GetActorInAttachSlot=fn({{"Slot","EnumProperty"}},function(_,i)if i==6 then return bag end end)
+    pouch89(bag,function()return g end)
+    p.ServerTriggerGrenade=fn({{"Grenade","ObjectProperty"}},function(_,item)assert(item==g) events="trigger" end)
+    g.SetPrimedForThrow=fn({{"Prime","BoolProperty"}},function(_,v)if v then events=events.." prime" end end)
+    p.ServerThrowAbsorbable=fn({{"AbsorbableToThrow","ObjectProperty"},{"InitialLocation","StructProperty"},{"InitialVelocity","StructProperty"}},function(_,item,a,v)assert(item==g and v.X>0) events=events.." toss" end)
+    p.CharacterMovement={MovementMode=1}
+    p.QuickSkill=obj("PlayerDash87")
+    p.QuickSkill.CanActivate=fn({},function()return 0 end)
+    p.ActivateQuickSkill=fn({},function()events=events.." dash" end)
+    local saved={} for k,v in pairs(r.h) do saved[k]=v end
+    api.harderBots=false
+    api.plan({active=0},r,{r,foe},9)
+    assert(not events:find("toss") and not events:find("trigger"),events)
+    events=""
+    r.h=saved
+    api.harderBots=true
+    for _,t in ipairs({10,11,12}) do api.plan(s,r,{r,foe},t) end
+    assert(events==" toss dash",events)
+end
+for _,scenario in ipairs({"stored","attached","near","wrong","released","flush","failed","backwards","stillSelected","detached","rejected","arc","wall"}) do
+    roster={}
+    local r,p=row("Throw88",0,100,0)
+    local e=row("Enemy88",1,100,1200)
+    local bag,g=obj("Bag88"),obj("HandGrenade_HE_C test88")
+    local s={active=0}
+    local sent,armed,triggered=false,0,false
+    local old=FindAllOf
+    function FindAllOf(k)
+        if k=="HandGrenadeBase" then return scenario=="wrong" and {obj("Another")} or {g} end
+        return old(k)
+    end
+    function g:GetWorld()return w end
+    function g:GetAttachParentActor()if scenario=="attached" then return bag end end
+    function g:K2_GetActorLocation()return {X=scenario=="near" and 100 or scenario=="backwards" and -800 or 800,Y=0,Z=0} end
+    if scenario=="arc" or scenario=="wall" then
+        g.RootComponent=obj("root")
+        function g.RootComponent:IsSimulatingPhysics()return false end
+        function g:GetActorEnableCollision()return true end
+        g.x=0
+        function g:K2_GetActorLocation()return {X=self.x,Y=0,Z=45} end
+        function g:K2_AddActorWorldOffset(v,sweep,hit)
+            assert(sweep)
+            if scenario=="wall" then hit.bBlockingHit=true else self.x=self.x+v.X end
+        end
+    end
+    p.GetCurrentGrenadeCount=fn({},function()return sent and scenario~="stored" and 0 or 1 end)
+    p.GetActorInAttachSlot=fn({{"Slot","EnumProperty"}},function(_,i)if i==6 then return bag end end)
+    pouch89(bag,function()return g end)
+    if scenario=="stillSelected" then bag.GetNextAvailableGrenade=fn({},function()return g end) end
+    if scenario=="rejected" then bag.reject=true end
+    if scenario=="detached" then
+        function g:GetAttachParentActor()if not self.free then return bag end end
+        function g:K2_DetachFromActor()self.free=true end
+    end
+    p.ServerTriggerGrenade=fn({},function()triggered=true end)
+    g.SetPrimedForThrow=fn({{"Prime","BoolProperty"}},function()armed=armed+1 end)
+    p.ServerThrowAbsorbable=fn({{"AbsorbableToThrow","ObjectProperty"},{"InitialLocation","StructProperty"},{"InitialVelocity","StructProperty"}},function()sent=true return scenario~="failed" end)
+    api.plan(s,r,{r,e},10)
+    local blocked=scenario=="attached" or scenario=="stillSelected" or scenario=="rejected"
+    assert(sent==not blocked and not triggered and armed==0,scenario)
+    if scenario=="failed" or scenario=="attached" then assert(not bag.removed) end
+    api.service(s,w,10.5,scenario=="flush")
+    for i=1,15 do api.service(s,w,10.5+i*.05,false) end
+    api.service(s,w,12,false)
+    assert(armed==((scenario=="released" or scenario=="detached" or scenario=="arc") and 1 or 0) and not next(s.flights or {}),scenario)
+    FindAllOf=old
+end
+do
+    roster={}
+    local r,p=row("Throw90",0,100,0)
+    local e=row("Enemy90",1,100,1250)
+    local bag,stored,clone=obj("Unsupported90"),obj("HandGrenade_HE_C stored"),obj("HandGrenade_HE_C copy")
+    local s={active=0}
+    local old=FindAllOf
+    function FindAllOf(k)if k=="HandGrenade_HE_C" then return {stored,clone} end return old(k) end
+    function stored:GetClass()return obj("HEClass")end
+    function w:SpawnActor(cls,loc)clone.pos=loc return clone end
+    function clone:GetWorld()return w end
+    function clone:GetAttachParentActor()return nil end
+    function clone:K2_GetActorLocation()return self.pos end
+    function clone:GetActorEnableCollision()return true end
+    function clone:K2_AddActorWorldOffset(v,sweep)
+        assert(sweep)
+        self.pos={X=self.pos.X+v.X,Y=0,Z=self.pos.Z+v.Z}
+    end
+    p.GetActorInAttachSlot=fn({{"Slot","EnumProperty"}},function(_,i)if i==6 then return bag end end)
+    p.GetCurrentGrenadeCount=fn({},function()return 1 end)
+    bag.GetNextAvailableGrenade=fn({},function()return stored end)
+    local launched,primed,triggered
+    p.ServerThrowAbsorbable=fn({{"AbsorbableToThrow","ObjectProperty"},{"InitialLocation","StructProperty"},{"InitialVelocity","StructProperty"}},function(_,g)launched=g return false end)
+    p.ServerTriggerGrenade=fn({{"Grenade","ObjectProperty"}},function(_,g)triggered=g end)
+    clone.SetPrimedForThrow=fn({{"Prime","BoolProperty"}},function(g)primed=g end)
+    api.plan(s,r,{r,e},10)
+    assert(launched==clone and not primed)
+    for i=1,18 do
+        api.service(s,w,10+i*.05,false)
+        if clone.pos.X<645 then assert(not primed and not triggered) end
+    end
+    assert(primed==clone and triggered==clone and clone.pos.X>900)
+    FindAllOf=old
+end
+do
+    roster={}
+    local a,p=row("Profession8_PlayerCharacterBP_C_A",0,100,0)
+    local b,q=row("Profession8_PlayerCharacterBP_C_B",1,100,140)
+    local s={active=0}
+    local old=StaticFindObject
+    local nav=obj("Nav90")
+    function StaticFindObject()return nav end
+    function nav:K2_ProjectPointToNavigation(_,point,out)out.ProjectedLocation=point return true end
+    function nav:NavigationRaycast()return false end
+    function p:K2_AddActorWorldOffset(v,swept)self.step=v end
+    q.K2_AddActorWorldOffset=p.K2_AddActorWorldOffset
+    api.plan(s,a,{a,b},10)
+    api.plan(s,b,{a,b},10)
+    api.motion(s,w,10.05,{[a.ps:GetFullName()]=a.ps,[b.ps:GetFullName()]=b.ps})
+    assert(p.step and q.step and p.step.Y*q.step.Y<0)
+    StaticFindObject=old
+end
+for _,entry in ipairs({{"Infiltrator","SMG"},{"Hunter","HandCannonEvander"},{"ARCL6","Sidearm"},{"Bosun","MachinePistol"},{"Guardian","Pistol"},{"Bones","SMG"}}) do
+    roster={}
+    local r,p=row(entry[1].."_PlayerCharacterBP_C_92",0,100,0)
+    local e,ep=row("Enemy92",1,100,950)
+    local g=weapon(entry[2],20)
+    local left=weapon(entry[2],20)
+    local rifle=weapon("BattleRifle",20)
+    function left:GetFullName()return g:GetFullName().." left" end
+    function left:K2_DestroyActor()self.destroyed=true end
+    function p:GetWorld()return w end
+    function p:K2_GetActorRotation()return {Yaw=0} end
+    function g:GetClass()return obj(entry[2].."Class")end
+    function w:SpawnActor(cls)return left end
+    p.slots[1],p.slots[3]=rifle,g
+    p.SetActorInAttachmentSlot_Common=fn({{"Slot","EnumProperty"},{"Actor","ObjectProperty"}},function(self,i,a)
+        assert(i==4)
+        self.slots[i]=a
+    end)
+    local s={active=0}
+    api.plan(s,r,{r,e},10)
+    for i=1,3 do api.service(s,w,10+i*.2,false) end
+    if entry[1]=="Bones" then
+        assert(not p.slots[4] and p.slots[1]==rifle and not left.firing)
+    else
+        assert(p.slots[1]==g and p.slots[4]==left and g.firing and left.firing,entry[1])
+        ep.hidden=true
+        api.service(s,w,10.8,false)
+        assert(not left.firing and not g.firing and left.destroyed and not p.slots[4] and p.slots[1]==rifle)
+    end
+end
+for _,case in ipairs({"ARCL6","Infiltrator","wall","native","ledge","air","close"}) do
+    roster={}
+    local r,p=row((case=="Infiltrator" and case or "ARCL6").."_PlayerCharacterBP_C_93",0,100,0)
+    local e=row("Enemy93",1,100,case=="close" and 900 or 1900)
+    local s={active=0}
+    p.CharacterMovement={MovementMode=case=="air" and 3 or 1}
+    local nav=obj("Navigation")
+    local old=StaticFindObject
+    function StaticFindObject()return nav end
+    function nav:K2_ProjectPointToNavigation(world,q,out)
+        out.ProjectedLocation=q
+        return case~="ledge"
+    end
+    function nav:NavigationRaycast()return false end
+    function p:K2_AddActorWorldOffset(v,sweep,hit)
+        assert(sweep and v.X<=40 and v.X>0)
+        if case=="wall" then hit.bBlockingHit=true else r.pos.X=r.pos.X+v.X end
+    end
+    local key=r.ps:GetFullName()
+    api.plan(s,r,{r,e},10)
+    if case=="native" then r.pos.X=350 end
+    for i=1,20 do api.motion(s,w,10+i*.04,{[key]=r.ps}) end
+    local expected=({ARCL6=1200,Infiltrator=800,native=350,close=700})[case] or 0
+    assert(math.abs(r.pos.X-expected)<1,case..r.pos.X)
+    assert(not next(s.dashes or {}))
+    if case~="air" then
+        api.plan(s,r,{r,e},11)
+        assert(not next(s.dashes))
+    end
+    StaticFindObject=old
+end
+do
+    local old=FindAllOf
+    local b,col=obj("CaptureBall"),obj("GrabCollider")
+    b.GrabCollider=col
+    function b:GetWorld()return w end
+    function b:K2_GetActorLocation()return {X=0,Y=0,Z=0}end
+    function b:GetAttachParentActor()return self.parent end
+    local count=0
+    function col:GetCollisionEnabled()return 1 end
+    function col:GetGenerateOverlapEvents()return true end
+    function col:SetGenerateOverlapEvents(on)if on then count=count+1 end end
+    local balls={b}
+    function FindAllOf(id)assert(id=="CaptureBall")return balls end
+    local r=row("Nearby",0,100,90)
+    local s={}
+    local function check(t)api.watchDrone(s,w,{r},t)end
+    b.parent=r.ps
+    for i=0,15 do check(i)end
+    b.parent=nil
+    balls[2]=b
+    for i=16,31 do check(i)end
+    balls[2]=nil
+    for i=32,41 do check(i)end
+    assert(count==0)
+    check(42) check(43)
+    assert(count==1)
+    FindAllOf=old
+end
+do
+    local r,p=row("ARCL6_PlayerCharacterBP_C_busy",0,100,0)
+    local e=row("Enemy",1,100,1700)
+    p.CharacterMovement={MovementMode=1}
+    p.CanUseQuickSkill=fn({},function()return false end)
+    local key=r.ps:GetFullName()
+    local s={active=0,weaponJobs={[key]={dual=true}}}
+    assert(api.tryDash(s,r,{r,e},12) and s.dashes[key].length==1200)
+end
+for _,case in ipairs({"arc","calima","dead","cooldown","flush","respawn"}) do
+    roster={}
+    local arc=case=="arc"
+    local r,p=row((arc and "ARCL6" or "Infiltrator").."_PlayerCharacterSkill95"..case,0,100,0)
+    local e=row("Enemy95",1,100,1800)
+    local key=r.ps:GetFullName()
+    local s={active=0}
+    p.CharacterMovement={MovementMode=1}
+    p.QuickSkill=obj(arc and "PowerSlideSkillBP_C_InputOnly" or "PlayerDashSkillBP_C_InputOnly")
+    local down,up,push=0,0,0
+    p.IsQuickSkillAvailable=fn({},function()return case~="cooldown" end)
+    p.QuickSkillPressed=fn({},function()down=down+1 end)
+    p.QuickSkillReleased=fn({},function()up=up+1 end)
+    function p:IsQuickSkillActive()return down>up end
+    function p:K2_AddActorWorldOffset()push=push+1 end
+    local started=api.tryDash(s,r,{r,e},10)
+    if case=="cooldown" then assert(not started and down==0)
+    else
+        assert(started and down==1 and up==0 and (not arc or r.c.focus==e.c:K2_GetPawn()),case)
+        local j=s.dashes[key]
+        if case=="dead" then p.hp=0
+        elseif case=="flush" then api.cancelDash(j,r.ps) api.cancelDash(j,r.ps)
+        elseif case=="respawn" then function r.c:K2_GetPawn()return obj("replacement")end
+        else p.CharacterMovement.MovementMode=3 end
+        for i=1,40 do
+            api.motion(s,w,10+i*.05,{[key]=r.ps})
+            if i==4 and (arc or case=="calima") then assert(up==(arc and 0 or 1)) end
+        end
+        assert(push==0 and up==(case=="respawn" and 0 or 1) and not s.dashes[key],case)
+    end
+end
+for _,arc in ipairs({true,false}) do
+    roster={}
+    local r,p=row((arc and "ARCL6" or "Infiltrator").."_PlayerCharacterBP_C_96",1,100,0)
+    local e=row("Enemy96",0,100,1700)
+    local key=r.ps:GetFullName()
+    local s={active=0,weaponJobs={[key]={dual=true}}}
+    p.CharacterMovement={MovementMode=1}
+    local skill=obj(arc and "PowerSlideSkillBP_C" or "PlayerDashSkillBP_C")
+    p.QuickSkill=skill
+    local count,stop,wrong,checked=0,0,0,false
+    p.IsQuickSkillActive=fn({{"bForUI","BoolProperty"}},function(_,ui)checked=ui==false return count>stop end)
+    p.IsQuickSkillAvailable=fn({},function()return true end)
+    skill.CanActivate=fn({},function()return 0 end)
+    skill.ActivateSkill=fn({},function(self)assert(self==skill) count=count+1 end)
+    skill.DeactivateSkill=fn({},function(self)assert(self==skill) stop=stop+1 end)
+    if not arc then skill.ButtonReleased=skill.DeactivateSkill end
+    assert(api.tryDash(s,r,{r,e},10))
+    local j=s.dashes[key]
+    assert(j.input=="ActivateSkill" and count==1 and checked)
+    assert(j.release==(arc and "DeactivateSkill" or "ButtonReleased"))
+    for i=1,40 do api.motion(s,w,10+i*.04,{[key]=r.ps}) end
+    assert(j.active and not j.assist and stop==1 and wrong==0 and not next(s.dashes))
+end
+for _,case in ipairs({"sprint","blocked","silent","normal"}) do
+    roster={}
+    local arc=case=="sprint" or case=="blocked"
+    local r,p=row((arc and "ARCL6" or "Infiltrator").."_PlayerCharacter97"..case,1,100,0)
+    local e=row("Enemy97",0,100,1900)
+    local key=r.ps:GetFullName()
+    local s={active=0}
+    p.CharacterMovement={MovementMode=1,MaxWalkSpeed=420}
+    p.bSprinting=false
+    function p:CanSprint()return true end
+    local nav=obj("Navigation97")
+    local old=StaticFindObject
+    function StaticFindObject()return nav end
+    function nav:K2_ProjectPointToNavigation(world,q,out)out.ProjectedLocation=q return true end
+    function nav:NavigationRaycast()return false end
+    function p:K2_AddActorWorldOffset(v,sweep)assert(sweep) r.pos.X=r.pos.X+v.X end
+    local function invalid()return case=="blocked" or arc and not p.bSprinting end
+    p.QuickSkill=obj("Skill97"..case)
+    p.QuickSkill.CanActivate=fn({},function()return invalid() and 8 or 0 end)
+    local now,down,up=0
+    p.IsQuickSkillAvailable=fn({},function()return not invalid()end)
+    p.QuickSkillPressed=fn({},function()down=now end)
+    p.QuickSkillReleased=fn({},function()up=now end)
+    function p:IsQuickSkillActive()return case~="silent" and down~=nil and not up end
+    assert(api.tryDash(s,r,{r,e},10))
+    local j=s.dashes[key]
+    for i=1,55 do now=i*.04 api.motion(s,w,10+now,{[key]=r.ps}) end
+    assert(not p.bSprinting and p.CharacterMovement.MaxWalkSpeed==420 and not next(s.dashes),case)
+    if case~="blocked" then assert((arc and up-down>=.65 and up-down<.70) or (not arc and up-down<=.08),case) end
+    if case=="blocked" or case=="silent" then assert(j.assist and math.abs(r.pos.X-(arc and 1200 or 800))<1,case)
+    else assert(j.active and not j.assist,case) end
+    StaticFindObject=old
+end
+do
+    local r,p=row("ARCL6_PlayerCharacter98",0,100,0)
+    local e=row("Enemy98",1,100,1800)
+    local s={active=0,motionEnabled=true}
+    local k=r.ps:GetFullName()
+    p.CharacterMovement={MovementMode=1}
+    local released,active,samples=false,true,0
+    function p:AddMovementInput(v,amount,force)
+        assert(v.X==1 and v.Y==0 and amount==1 and force)
+        if released then samples=samples+1 end
+    end
+    p.QuickSkillPressed=fn({},function()end)
+    p.QuickSkillReleased=fn({},function()released=true end)
+    p.IsQuickSkillAvailable=fn({},function()return true end)
+    assert(api.tryDash(s,r,{r,e},10))
+    function p:IsQuickSkillActive()return active end
+    for i=1,20 do api.motion(s,w,10+i*.05,{[k]=r.ps}) end
+    assert(released and samples>=6 and api.arcPending(s))
+    active=false
+    api.motion(s,w,11.05,{[k]=r.ps})
+    assert(not api.arcPending(s))
+    local last=samples
+    api.motion(s,w,11.1,{[k]=r.ps})
+    assert(last==samples)
+end
+for _,moving in ipairs({true,false}) do
+    local r,p=row("Infiltrator_PlayerCharacter98",0,100,0)
+    local e=row("Enemy98",1,100,1800)
+    local s={active=0}
+    local key=r.ps:GetFullName()
+    p.CharacterMovement={MovementMode=1}
+    function p:GetVelocity()return {X=0,Y=moving and -450 or 0,Z=0}end
+    function r.c:GetControlRotation()return {Yaw=90}end
+    local added,up=0,0
+    function p:AddMovementInput()added=added+1 end
+    p.QuickSkillPressed=fn({},function()end)
+    p.QuickSkillReleased=fn({},function()up=up+1 end)
+    p.IsQuickSkillAvailable=fn({},function()return true end)
+    assert(api.tryDash(s,r,{r,e},10))
+    local j=s.dashes[key]
+    assert(math.abs(j.dx)<.001 and j.dy==(moving and -1 or 1))
+    api.motion(s,w,10.05,{[key]=r.ps})
+    assert(up==1 and added==0 and not r.c.focus)
+end
+for _,arc in ipairs({true,false}) do
+    local r,p=row((arc and "ARCL6" or "Infiltrator").."_PlayerCharacter99",0,100,0)
+    local s={active=0}
+    local key=r.ps:GetFullName()
+    p.CharacterMovement={MovementMode=1}
+    function p:GetVelocity()return {X=0,Y=525,Z=0}end
+    p.QuickSkillPressed=fn({},function()end)
+    p.QuickSkillReleased=fn({},function()end)
+    p.IsQuickSkillAvailable=fn({},function()return true end)
+    assert(not api.tryDash(s,r,{r},.5))
+    assert(api.tryDash(s,r,{r},1.25))
+    local j=s.dashes[key]
+    assert(j.direction=="route" and j.dx==0 and j.dy==1 and not r.c.focus)
+    api.cancelDash(j,r.ps)
+    s.dashes={}
+    local e=row("Enemy99",1,100,850)
+    assert(api.tryDash(s,r,{r,e},10))
+    j=s.dashes[key]
+    if arc then assert(math.abs(j.dy)>.8 and j.direction=="combat diagonal")
+    else assert(j.dx==0 and j.dy==1 and j.direction=="velocity") end
+end
+do
+ local run=assert(load(code.."\nreturn trackedRun"))()
+ local p=obj("PlayerGuard105")
+ local changes={}
+ p.SetSprintEnabled=fn({{"bEnable","BoolProperty"},{"Key","NameProperty"}},function(_,v,key)
+    assert(key=="RevivalTrackedRun")
+    changes[#changes+1]=tostring(v)
+ end)
+ local old=FName
+ function FName(n)return n end
+ run.native(p,true) run.native(p,true) run.native(p,false)
+ FName=old
+ assert(table.concat(changes,",")=="false,true")
+end
+
+for _,case in ipairs({{"Infiltrator","Shotgun","SMG",true},{"Salters","Launcher","Pistol",true},{"Infiltrator","Rifle","SMG",false},{"Guardian","Shotgun","SMG",false}}) do
+ for _,ammo in ipairs({0,12}) do
+    roster={}
+    local r,p=row(case[1].."_PlayerCharacterBP_C",0,100,0)
+    local foe=row("FarTarget",1,100,2000)
+    local s={active=0}
+    local primary,secondary=weapon(case[2],8),weapon(case[3],ammo)
+    p.slots[1],p.slots[3]=primary,secondary
+    local live={r,foe}
+    api.plan(s,r,live,10)
+    assert(p.slots[1]==primary)
+    foe.pos.X=2001
+    api.plan(s,r,live,11)
+    if case[4] and ammo>0 then
+        assert(p.slots[1]==secondary,case[1])
+        for i=1,3 do api.service(s,w,11+i*.15,false) end
+        assert(secondary.firing and not primary.firing,case[1])
+        foe.pos.X=2000
+        api.service(s,w,11.6,false)
+        assert(p.slots[1]==primary and p.slots[3]==secondary)
+    else assert(p.slots[1]==primary) end
+ end
+end
+
+for _,case in ipairs({{"Infiltrator","MachinePistol"},{"Hunter","HandCannonEvander"},{"ARCL6","Sidearm"}}) do
+ roster={}
+ local r,p=row(case[1].."_PlayerCharacterBP_C_Dual",0,100,0)
+ local foe=row("TargetDual",1,100,2350)
+ local a,b=weapon(case[2],12),weapon(case[2],12)
+ function b:GetFullName()return a:GetFullName().." offhand" end
+ local ammo,calls=12,0
+ function b:GetAmmoInClip()return ammo end
+ b.Reload=fn({},function()calls=calls+1 end)
+ p.slots[1],p.slots[3]=a,b
+ local s={active=0}
+ assert(api.plan(s,r,{r,foe},10))
+ for i=1,3 do api.service(s,w,10+i*.2,false) end
+ assert(p.slots[4]==b and a.firing and b.firing)
+ ammo=0
+ api.service(s,w,11,false)
+ api.service(s,w,11.2,false)
+ assert(calls==1 and a.firing and not b.firing and p.slots[4]==b)
+ api.service(s,w,11.6,false)
+ p.slots[3],p.slots[4]=b,nil
+ api.service(s,w,11.8,false)
+ assert(calls==1 and p.slots[4]==b and not b.firing)
+ ammo=12
+ api.service(s,w,12.2,false)
+ api.service(s,w,12.4,false)
+ assert(b.firing and a.firing and calls==1)
+ api.service(s,w,12.6,true)
+ assert(not a.firing and not b.firing and p.slots[3]==b)
+end
+
+for _,both in ipairs({false,true}) do
+ roster={}
+ local r,p=row("ARCL6_PlayerCharacterBP_C_Dual",0,100,0)
+ local foe=row("TargetARC",1,100,1500)
+ local a,b=weapon("Pistol",12),weapon("Pistol",12)
+ function b:GetFullName()return a:GetFullName().." offhand" end
+ for _,g in ipairs({a,b}) do
+    g.clip,g.calls=12,0
+    function g:GetAmmoInClip()return self.clip end
+    g.Reload=fn({},function(self)self.calls=self.calls+1 end)
+ end
+ p.slots[1],p.slots[4]=a,b
+ local s={active=0}
+ assert(api.plan(s,r,{r,foe},10))
+ for i=1,3 do api.service(s,w,10+i*.2,false) end
+ assert(a.firing and b.firing)
+ a.clip=0
+ if both then b.clip=0 end
+ api.service(s,w,11,false)
+ api.service(s,w,11.2,false)
+ assert(a.calls==1 and not a.firing and b.calls==(both and 1 or 0) and b.firing==not both)
+ api.service(s,w,11.6,false)
+ a.clip,b.clip=12,12
+ api.service(s,w,11.8,false)
+ assert(a.firing and b.firing and a.calls==1 and p.slots[4]==b)
+ api.service(s,w,12,true)
 end

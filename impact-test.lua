@@ -1,7 +1,7 @@
 -- Run from the source root with Lua 5.4.
 local f=assert(io.open("payload/ue4ss/Mods/CanalProbe/scripts/main.lua","rb"))
 local src=f:read("*a") f:close()
-local hit,shot=assert(load(src:match('^(.-)log%("Loaded v0%.72%.').."\nreturn impact,shotSample"))()
+local hit,shot=assert(load(src:match('^(.-)log%("Loaded v1%.54%.').."\nreturn impact,shotSample"))()
 local function obj(id)
  return {GetFullName=function()return id end,IsValid=function()return true end}
 end
@@ -19,6 +19,7 @@ local yaw,hp,armor=0,100,50
 function p:K2_GetActorLocation()return {X=500,Y=500,Z=0}end
 function p:K2_GetActorRotation()return {Yaw=yaw}end
 function p:GetHealth()return hp end
+function p:GetMaxHealth()return 100 end
 function p:GetCurrentArmor()return armor end
 function attacker:K2_GetActorLocation()return {X=600,Y=500,Z=0}end
 local data={DamageTime=0,DamageAmount=12}
@@ -73,3 +74,35 @@ assert(#output==6 and output[1].pos==201 and output[4].pos==202)
 binds[8]();binds[10]()
 assert(hit.panel(90,false,100)[9]==100 and hit.panel(90,true,100)[9]==100)
 print("360 angles, facing rotation, simultaneous shooting, armor, recovery, respawn, calibration passed")
+local hit2,fx=assert(load(src:match('^(.-)log%("Loaded v1%.54%.').."\nreturn impact,cameraFX"))()
+fx.enabled=true
+rec={hands={}}
+local function check(t)hit2.poll(rec,p,pc,t,lib)end
+reset()
+hp=92 check(10)
+hp=110
+for i=1,5 do check(10+i*.05) end
+local seen={}
+assert(#output==10)
+for _,v in ipairs(output) do
+ assert(v.ms==50 and v.key:find("RevivalHeal"))
+ for i,n in ipairs(v.b)do
+  if n>0 then
+   local k=v.pos*100+i
+   assert(not seen[k])
+   seen[k]=true
+  end
+ end
+end
+for i=1,20 do assert(seen[20100+i] and seen[20200+i]) end
+reset()
+for i=1,10 do hp=110-i check(10.3+i*.05) end
+assert(#output==0 and not rec.kick)
+hp=125 check(10.9)
+reset()
+hp=118 data.DamageTime=11 check(11)
+assert(#output>0 and rec.kick and stop.RevivalHeal1 and stop.RevivalHeal2)
+reset()
+rec={hands={},noVest=true}
+check(12) hp=112 check(12.1)
+assert(not rec.kick and #output==0)

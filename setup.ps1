@@ -98,7 +98,7 @@ function FindRightAxis($base){
  }
  return $other
 }
-function InstallRevival($base,$local,$src,$hold=$true,$slide=$true,$jump=$true){
+function InstallRevival($base,$local,$src,$hold=$true,$slide=$true,$jump=$true,$shake=$true,$bullets=$true,$blood=$true,$footprints=$true,$blasts=$true,$fog=$true,$harderBots=$true){
  if(![IO.File]::Exists((Join-Path $base 'Firestorm-Win64-Shipping.exe'))){throw 'Invalid Larcenauts game directory.'}
  if(Get-Process -Name 'Firestorm-Win64-Shipping','Larcenauts' -ErrorAction SilentlyContinue){throw 'Close Larcenauts before running setup.'}
  $ini=Join-Path $local 'Firestorm/Saved/Config/WindowsClient/Engine.ini'
@@ -119,6 +119,12 @@ function InstallRevival($base,$local,$src,$hold=$true,$slide=$true,$jump=$true){
   $pattern='(?im)^[ \t]*CanalProbe[ \t]*:[^\r\n]*\r?\n?'
   $list="CanalProbe : 1`r`n"+($list -replace $pattern,'')
   $files[(Join-Path $base $mod)]=Join-Path $src $mod
+  $rock="ue4ss/Mods/CanalProbe/scripts/Rock.png"
+  $files[(Join-Path $base $rock)]=Join-Path $src $rock
+  $fogTexture="ue4ss/Mods/CanalProbe/scripts/Haze.png"
+  $files[(Join-Path $base $fogTexture)]=Join-Path $src $fogTexture
+  $crater='ue4ss/Mods/CanalProbe/scripts/Crater.png'
+  $files[(Join-Path $base $crater)]=Join-Path $src $crater
   $stick='ue4ss/Mods/CanalProbe/scripts/RevivalStick.dll'
   $files[(Join-Path $base $stick)]=Join-Path $src $stick
   $files[$mods]=Join-Path $work 'mods.new'
@@ -144,10 +150,10 @@ function InstallRevival($base,$local,$src,$hold=$true,$slide=$true,$jump=$true){
   $dest=Join-Path $base $mod
   $script=[IO.File]::ReadAllText($files[$dest])
   $start=$script.IndexOf('local crouchSlide=(function()')
-  $end=$script.IndexOf('local holdSprint=',$start)
+  $end=$script.IndexOf('local sprintArms=',$start)
   if($start -lt 0 -or $end -le $start){throw 'Cannot configure slide option.'}
   $files[$dest]=Join-Path $work 'noslide.lua'
-  [IO.File]::WriteAllText($files[$dest],$script.Substring(0,$start)+"local crouchSlide={sample=function()end,reset=function()end}`n"+$script.Substring($end))
+  [IO.File]::WriteAllText($files[$dest],$script.Substring(0,$start)+"local crouchSlide={active=function()return false end,sample=function()end,reset=function()end}`n"+$script.Substring($end))
  }
  $jumpIni=Join-Path $base 'RevivalJump.ini'
  if($jump){
@@ -161,8 +167,32 @@ function InstallRevival($base,$local,$src,$hold=$true,$slide=$true,$jump=$true){
   $start=$script.IndexOf('local stickJump=(function()')
   $end=$script.IndexOf('local crouchSlide=',$start)
   if($start -lt 0 -or $end -le $start){throw 'Cannot configure jump option.'}
+  $guard=$script.IndexOf('    local function movement(p)',$start)
+  if($guard -lt $start -or $guard -ge $end){throw 'Missing airborne sprint guard.'}
   $files[$dest]=Join-Path $work 'nojump.lua'
-  [IO.File]::WriteAllText($files[$dest],$script.Substring(0,$start)+"local stickJump={sample=function()end,reset=function()end}`n"+$script.Substring($end))
+  [IO.File]::WriteAllText($files[$dest],$script.Substring(0,$guard)+"    return {blockSprint=blockSprint,sample=function()end,reset=function()end}`nend)()`n"+$script.Substring($end))
+ }
+ $dest=Join-Path $base $mod
+ $script=[IO.File]::ReadAllText($files[$dest])
+ $options=[ordered]@{
+  'local api={harderBots=true}'="local api={harderBots=$($harderBots.ToString().ToLowerInvariant())}"
+  'local fx={enabled=false}'="local fx={enabled=$($shake.ToString().ToLowerInvariant())}"
+  'fx.bullets=true'="fx.bullets=$($bullets.ToString().ToLowerInvariant())"
+  'fx.blood=true'="fx.blood=$($blood.ToString().ToLowerInvariant())"
+  'fx.footprints=true'="fx.footprints=$($footprints.ToString().ToLowerInvariant())"
+  'fx.blasts=true'="fx.blasts=$($blasts.ToString().ToLowerInvariant())"
+  'local api={fog=true}'="local api={fog=$($fog.ToString().ToLowerInvariant())}"
+ }
+ foreach($token in $options.Keys){
+  if(!$script.Contains($token)){throw "Missing effects setting $token"}
+  $script=$script.Replace($token,$options[$token])
+ }
+ $files[$dest]=Join-Path $work 'effects.lua'
+ [IO.File]::WriteAllText($files[$dest],$script)
+ # Use the normal backup and rollback transaction. Never glob map saves.
+ foreach($leaf in @('ForgeInput.dll','ForgePanel.png','ForgeFocus.png','ForgeField.png','ForgeButton.png','Revival-Forge-Station.txt')){
+  $old=if($leaf -eq 'Revival-Forge-Station.txt'){Join-Path $base $leaf}else{Join-Path $base "ue4ss/Mods/CanalProbe/scripts/$leaf"}
+  if([IO.File]::Exists($old)){$files[$old]=$null}
  }
  $files[(Join-Path $base 'Collect-Revival.cmd')]=Join-Path $src 'Collect-Revival.cmd'
  $files[$ini]=Join-Path $work 'engine.new'
@@ -190,6 +220,7 @@ function InstallRevival($base,$local,$src,$hold=$true,$slide=$true,$jump=$true){
    [IO.File]::Copy($files[$dest],$dest,$saved.ContainsKey($dest))
    if((Get-FileHash -LiteralPath $dest).Hash -ne (Get-FileHash -LiteralPath $files[$dest]).Hash){throw "Verification failed for $dest"}
   }
+  if(![IO.File]::ReadAllText((Join-Path $base $mod)).Contains('Loaded v1.54.')){throw 'Installed script version mismatch. Expected v1.54.'}
  }catch{
   $reason=$_.Exception.Message
   $failed=$false

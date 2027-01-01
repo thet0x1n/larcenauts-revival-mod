@@ -1,5 +1,5 @@
 local f=assert(io.open("payload/ue4ss/Mods/CanalProbe/scripts/main.lua","rb"))
-local code=assert(f:read("*a"):match('^(.-)log%("Loaded v0%.72%.'));f:close()
+local code=assert(f:read("*a"):match('^(.-)log%("Loaded v1%.54%.'));f:close()
 local hold=assert(load(code.."\nreturn holdSprint"))()
 function FName(k)return k end
 local pc,p={},{}
@@ -29,7 +29,8 @@ function m:GetFullName()return "Movement" end
 p.CharacterMovement=m
 function pc:GetWorld()return {GameState={GetServerWorldTimeSeconds=function()return t end}} end
 function p:LaunchCharacter(v,xy,z)
- assert(v.X==0 and v.Y==0 and math.abs((v.Z/360)^2-1.5)<.0001 and xy==false and z==true)
+ assert(not p.bSprinting)
+ assert(v.X==0 and v.Y==0 and math.abs((v.Z^2-360^2*1.5)/(2*(m.expected or 980))-75)<.0001 and xy==false and z==true)
  n=n+1
 end
 local function move(v,k)
@@ -37,9 +38,14 @@ local function move(v,k)
  for i=1,k or 1 do t=t+.05 jump.sample(pc) end
 end
 move("up") move("neutral") move("other") move("up") assert(n==0)
+p.bSprinting=true
 move("neutral") move("rising",2) move("up",20) assert(n==1)
 m.MovementMode=3 move("neutral") move("up") m.MovementMode=1 move("up",8) assert(n==1)
+m.expected=1470
+m.GravityScale=1.5
 move("neutral") move("up") move("neutral") move("up") assert(n==2)
+m.expected=750
+function m:GetGravityZ() return -750 end
 move("neutral",15) move("offline") move("up") assert(n==2)
 move("neutral") move("rising",8) move("up") assert(n==2)
 pc.remote=true move("neutral") move("up") pc.remote=false move("up") assert(n==2)

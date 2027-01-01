@@ -1,7 +1,7 @@
 -- Run with Lua 5.4 in the source directory.
 local file=assert(io.open("payload/ue4ss/Mods/CanalProbe/scripts/main.lua","rb"))
 local src=file:read("*a") file:close()
-local check=assert(load(src:match('^(.-)log%("Loaded v0%.72%.').."\nreturn heistHalf"))()
+local check=assert(load(src:match('^(.-)log%("Loaded v1%.54%.').."\nreturn heistHalf"))()
 local function obj(n)
  return {IsValid=function()return true end, GetFullName=function()return n end}
 end
